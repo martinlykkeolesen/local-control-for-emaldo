@@ -79,6 +79,18 @@ pub const CMD_READ_BSENSOR_REGISTER: u16 = 0x1015;
 #[allow(dead_code)]
 pub const CMD_READ_LIN_ADVANCED: u16 = 0x1019;
 
+// ---- sidecar control-write commands (low command space) ------------------
+// The vendor app sends these continuously to keep peripherals (notably the EV
+// gun) enabled — captured in the emulator (see docs/EV_PROTOCOL.md). Unlike
+// the 0x10xx reads they are writes into the sidecar's control space.
+/// `EvGunControl` — enables/drives the EV gun output. Default (all-zero) data.
+pub const CMD_EV_GUN_CONTROL: u16 = 0x0008;
+/// `LInControl` — input/grid-connection control. Default data `07 01 04 00`.
+pub const CMD_LIN_CONTROL: u16 = 0x0006;
+/// `0xFF11` — no data; the first frame the app sends at boot, re-sent
+/// periodically (subsystem/EV wake).
+pub const CMD_EV_SUBSYS: u16 = 0xFF11;
+
 pub const DEFAULT_TIMEOUT_MS: u64 = 800;
 
 #[derive(Clone, Debug)]
@@ -266,7 +278,9 @@ impl Client {
                 return Err(format!("mcu command {command:#06x}: timeout"));
             }
             let remain = deadline - now;
-            let wait = remain.min(Duration::from_millis(100)).max(Duration::from_millis(1));
+            let wait = remain
+                .min(Duration::from_millis(100))
+                .max(Duration::from_millis(1));
             match self.port.read_timeout(&mut buf, wait) {
                 Ok(n) if n > 0 => {
                     for f in split.push(&buf[..n]) {
@@ -299,6 +313,25 @@ impl Client {
 
     pub fn read(&mut self, command: u16) -> Result<Vec<u8>, String> {
         self.request(command, &[])
+    }
+
+    /// Send a command without waiting for a reply (sidecar control writes are
+    /// not always acknowledged). Returns immediately.
+    pub fn send(&mut self, command: u16, data: &[u8]) -> Result<(), String> {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let frame = encode(TYPE_REQUEST, seq, command, data)?;
+        self.port.write_all(&frame)
+    }
+
+    /// One round of the sidecar control writes the vendor app sends to keep
+    /// peripherals (the EV gun) enabled: `0xFF11`, `0x0008 EvGunControl` and
+    /// `0x0006 LInControl`. Read replies are left in the buffer for the poll.
+    pub fn control_burst(&mut self) -> Result<(), String> {
+        self.send(CMD_EV_SUBSYS, &[])?;
+        self.send(CMD_EV_GUN_CONTROL, &[0, 0, 0, 0])?;
+        self.send(CMD_LIN_CONTROL, &[0x07, 0x01, 0x04, 0x00])?;
+        Ok(())
     }
 }
 
@@ -503,9 +536,15 @@ impl BatteryInfo {
         }
         let u = |o: usize| u16::from_le_bytes([d[o], d[o + 1]]);
         let mut off = 24usize;
-        let model = take_len_bytes(d, &mut off).map(bytes_to_string).unwrap_or_default();
-        let version = take_len_bytes(d, &mut off).map(bytes_to_string).unwrap_or_default();
-        let barcode = take_len_bytes(d, &mut off).map(bytes_to_string).unwrap_or_default();
+        let model = take_len_bytes(d, &mut off)
+            .map(bytes_to_string)
+            .unwrap_or_default();
+        let version = take_len_bytes(d, &mut off)
+            .map(bytes_to_string)
+            .unwrap_or_default();
+        let barcode = take_len_bytes(d, &mut off)
+            .map(bytes_to_string)
+            .unwrap_or_default();
         Some(BatteryInfo {
             index,
             status: u(0),
@@ -606,8 +645,12 @@ impl InverterInfo {
             *e = u16::from_le_bytes([d[off], d[off + 1]]);
             off += 2;
         }
-        let model = take_len_bytes(d, &mut off).map(bytes_to_string).unwrap_or_default();
-        let version = take_len_bytes(d, &mut off).map(bytes_to_string).unwrap_or_default();
+        let model = take_len_bytes(d, &mut off)
+            .map(bytes_to_string)
+            .unwrap_or_default();
+        let version = take_len_bytes(d, &mut off)
+            .map(bytes_to_string)
+            .unwrap_or_default();
         let fan_status = *d.get(off).unwrap_or(&0);
         Some(InverterInfo {
             index,
@@ -637,7 +680,9 @@ impl McuInfo {
         let mut off = 0usize;
         let model = take_len_bytes(d, &mut off).map(bytes_to_string)?;
         let version = take_len_bytes(d, &mut off).map(bytes_to_string)?;
-        let barcode = take_len_bytes(d, &mut off).map(bytes_to_string).unwrap_or_default();
+        let barcode = take_len_bytes(d, &mut off)
+            .map(bytes_to_string)
+            .unwrap_or_default();
         Some(McuInfo {
             model,
             version,
@@ -734,8 +779,7 @@ impl Snapshot {
             p.ev_w = (i.ev_gun as i32 - o.ev_gun as i32) * 100;
         }
         if let Some(b) = &self.battery {
-            p.battery_w =
-                (b.total_voltage_mv as i64 * b.current_ma as i64 / 1_000_000) as i32;
+            p.battery_w = (b.total_voltage_mv as i64 * b.current_ma as i64 / 1_000_000) as i32;
         } else if let (Some(i), Some(o)) = (&self.input_power, &self.output_power) {
             p.battery_w = (i.battery_100w() - o.battery_100w()) * 100;
         }
@@ -759,8 +803,11 @@ pub fn read_snapshot(c: &mut Client, read_registers: bool) -> Snapshot {
 /// `true` for failures of the port itself (as opposed to a command the
 /// device did not answer in time).
 fn is_transport(e: &str) -> bool {
-    e.starts_with("mcu read:") || e.starts_with("io:") || e.starts_with("serial:")
-        || e.contains("write:") || e.contains("poll at")
+    e.starts_with("mcu read:")
+        || e.starts_with("io:")
+        || e.starts_with("serial:")
+        || e.contains("write:")
+        || e.contains("poll at")
 }
 
 /// Snapshot that distinguishes a dead port (`Err`) from a device that
@@ -882,8 +929,16 @@ fn read_snapshot_inner(c: &mut Client, read_registers: bool) -> Result<Snapshot,
 
     if read_registers {
         for (key, addr, count) in [
-            ("mcu:reg:0x0fa0", crate::regs::HS_BLOCK_ADDR, crate::regs::HS_BLOCK_COUNT),
-            ("mcu:reg:0x0faf", crate::regs::HS_FAST_ADDR, crate::regs::HS_FAST_COUNT),
+            (
+                "mcu:reg:0x0fa0",
+                crate::regs::HS_BLOCK_ADDR,
+                crate::regs::HS_BLOCK_COUNT,
+            ),
+            (
+                "mcu:reg:0x0faf",
+                crate::regs::HS_FAST_ADDR,
+                crate::regs::HS_FAST_COUNT,
+            ),
         ] {
             match read_inverter_registers(c, 0, addr, count as u8) {
                 Ok(d) => {
@@ -918,7 +973,9 @@ pub fn read_inverter_registers(
 #[allow(dead_code)]
 pub fn registers_u16(data: &[u8], len: u8) -> Vec<u16> {
     if data.len() == len as usize * 2 {
-        data.as_chunks::<2>().0.iter()
+        data.as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect()
     } else {
@@ -961,7 +1018,10 @@ pub fn probe(
 }
 
 pub fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -996,6 +1056,22 @@ mod tests {
         // The same frame the vendor app sends for a 0x1000 read at seq 0x52.
         let got = encode(TYPE_REQUEST, 0x0052, CMD_READ_GLOBAL_ERR, &[]).unwrap();
         assert_eq!(got, hexbytes("000001060052000010000044"));
+    }
+
+    #[test]
+    fn control_burst_frames_are_the_captured_control_writes() {
+        // From the emulator capture (fake_mcu.log): 0xFF11 no data,
+        // 0x0008 EvGunControl 00 00 00 00, 0x0006 LInControl 07 01 04 00.
+        let sub = encode(TYPE_REQUEST, 2, CMD_EV_SUBSYS, &[]).unwrap();
+        assert_eq!(decode(&sub).unwrap().command, 0xFF11);
+        let ev = encode(TYPE_REQUEST, 2, CMD_EV_GUN_CONTROL, &[0, 0, 0, 0]).unwrap();
+        let f = decode(&ev).unwrap();
+        assert_eq!(f.command, 0x0008);
+        assert_eq!(f.data, vec![0, 0, 0, 0]);
+        let lin = encode(TYPE_REQUEST, 2, CMD_LIN_CONTROL, &[0x07, 0x01, 0x04, 0x00]).unwrap();
+        let f = decode(&lin).unwrap();
+        assert_eq!(f.command, 0x0006);
+        assert_eq!(f.data, vec![0x07, 0x01, 0x04, 0x00]);
     }
 
     #[test]

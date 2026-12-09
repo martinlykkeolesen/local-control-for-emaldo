@@ -428,6 +428,44 @@ impl Engine {
                 continue;
             }
             let reg = setpoint_w;
+            // Protection derating: temperature/cell-voltage/SOC limits are
+            // applied to every setpoint that would actually be written.
+            // Sleep and auto write nothing and skip this block.
+            let verdict = crate::derate::apply(
+                &cfg.derate,
+                reg,
+                st.battery.soc_percent,
+                st.battery.temp_min_c,
+                st.battery.temp_max_c,
+                st.battery.cell_min_mv,
+                st.battery.charge_blocked,
+                &crate::derate::DerateSource::Policy,
+            );
+            let applied = verdict.watts;
+            self.telem.update(|s| {
+                s.derate.enabled = cfg.derate.enabled;
+                s.derate.level = verdict.level_percent();
+                s.derate.charge_percent = (verdict.charge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.discharge_percent = (verdict.discharge_factor * 100.0).round().clamp(0.0, 100.0) as i32;
+                s.derate.charge_blocked = verdict.charge_blocked;
+                s.derate.discharge_blocked = verdict.discharge_blocked;
+                s.derate.requested_w = reg;
+                s.derate.applied_w = applied;
+                s.derate.limit = verdict.summary();
+            });
+            if verdict.clamped {
+                self.telem.add_event(
+                    "warn",
+                    "derate",
+                    format!(
+                        "setpoint derated {} -> {} W: {}",
+                        reg,
+                        applied,
+                        verdict.summary()
+                    ),
+                );
+            }
+            let reg = applied;
             // Send on change; refresh every keepalive_secs as a keepalive;
             // and retry every ~10 s while writes are enabled but the last
             // attempt has not been verified (rate-limited, bus reconnect,
@@ -602,7 +640,34 @@ fn defend_absolute_min(
 ) -> (i32, String) {
     let floor = p.absolute_min_percent;
     let have_battery = st.battery.modules > 0 || st.battery.capacity_wh > 0.0;
-    if floor <= 0.0 || !have_battery || st.battery.soc_percent > floor || w > 0 {
+    if floor <= 0.0 || !have_battery || st.battery.soc_percent > floor {
+        return (w, reason);
+    }
+    // Emergency recharge (opt-in): below the absolute minimum, charge back up
+    // to it at any price instead of just holding — even when the planner has
+    // already produced a small charge (the plan is free to charge, but it must
+    // not be the only thing that happens at the floor). Capped by the charge
+    // limit and refused at/above the max SOC; repeats each tick until met.
+    if p.emergency_charge_enabled
+        && st.battery.capacity_wh > 0.0
+        && st.battery.soc_percent < p.optimizer.max_soc_percent
+    {
+        let target = (floor + p.emergency_charge_margin_percent.max(0.0)).min(p.optimizer.max_soc_percent);
+        let need_wh = ((target - st.battery.soc_percent).max(0.0)) / 100.0 * st.battery.capacity_wh;
+        let cap_w = if p.charge_limit_w > 0 { p.charge_limit_w } else { 3000 };
+        let slot_w = (need_wh * 4.0).ceil() as i32; // Wh over 0.25 h -> W
+        let w = slot_w.clamp(1, cap_w);
+        return (
+            w,
+            format!(
+                "absolute-min emergency recharge: soc={:.1}% < {floor:.0}%, charging +{w}W to {target:.1}% (was: {reason})",
+                st.battery.soc_percent
+            ),
+        );
+    }
+    // A planner/charge setpoint already above 0 is fine (it charges); only the
+    // non-charging cases need the hold.
+    if w > 0 {
         return (w, reason);
     }
     let bleed = if p.optimizer.self_consumption_w > 0.0 {
@@ -666,6 +731,9 @@ fn plain_summary(
             "The plan expected no sun, but the PV is producing: the inverters stay on and store the surplus ({}).",
             power(setpoint_w)
         );
+    }
+    if reason.starts_with("absolute-min emergency recharge") {
+        return format!("Battery is below its protected minimum ({soc:.0}%) — charging at any price back up to the minimum.");
     }
     if reason.starts_with("absolute-min defence") {
         return format!(
@@ -740,6 +808,30 @@ fn plain_summary(
 }
 
 
+/// Battery discharge (W, positive number) to cover a grid-import spike during
+/// EV charging so house + EV stays under `fuse_limit_a − fuse_margin_a`. Zero
+/// unless the assist is on, the car is charging, import exceeds the budget and
+/// the SOC is above the discharge floor. Bounded by `discharge_limit_w`.
+fn ev_fuse_assist(policy: &crate::config::PolicyConfig, st: &crate::telemetry::State) -> i32 {
+    if !policy.ev_fuse_assist || policy.fuse_limit_a <= 0.0 || st.ev.charging_w <= 200.0 {
+        return 0;
+    }
+    if st.battery.soc_percent <= discharge_floor(policy) {
+        return 0;
+    }
+    let v = if st.meter.voltage_v[0] > 180.0 {
+        st.meter.voltage_v[0]
+    } else {
+        230.0
+    };
+    let budget_w = (policy.fuse_limit_a - policy.fuse_margin_a.max(0.0)) * 3.0 * v;
+    let excess_w = st.grid.net_w - budget_w;
+    if excess_w <= 0.0 {
+        return 0;
+    }
+    (excess_w.round() as i32).min(policy.discharge_limit_w.max(0))
+}
+
 /// The cached plan's action for the current slot, with the reserve clamp
 /// applied fresh every tick (SOC may have crossed the floor since the plan
 /// was computed).
@@ -758,6 +850,12 @@ fn current_action(
         None => (plan.now_power_w, plan.now_intent),
     };
     let mut w = follow_house(intent, w, policy, st);
+    // EV transient fuse assist: cover a spike from the battery so the house
+    // stays under the main fuse while the EV ramps down.
+    let assist = ev_fuse_assist(policy, st);
+    if assist > 0 {
+        w = w.min(-assist);
+    }
     if w < 0 && st.battery.soc_percent <= discharge_floor(policy) {
         w = 0;
     }
@@ -1476,6 +1574,33 @@ mod tests {
     }
 
     #[test]
+    fn emergency_charge_refills_to_the_absolute_min() {
+        let mut c = cfg_with("idle"); // absolute_min 10, margin 1, charge cap 3000
+        // Off by default: below the floor it only holds.
+        let (w, _) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 0, "idle".into());
+        assert_eq!(w, 170);
+        // Enabled: charges toward floor + margin (11 %) instead of holding.
+        c.emergency_charge_enabled = true;
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 0, "idle".into());
+        assert!(w > 0 && w <= c.charge_limit_w, "w={w}");
+        assert!(r.contains("emergency recharge"), "{r}");
+        // (11-6)% of 15 kWh = 750 Wh over a 0.25 h slot = 3000 W, at the cap
+        // (the test config caps charging at 2000 W).
+        assert_eq!(w, c.charge_limit_w);
+        // At/above the floor nothing happens; a charging setpoint is left alone.
+        assert_eq!(defend_absolute_min(&c, &state_with_battery(11.0), 170.0, 0, "idle".into()).0, 0);
+        // A positive setpoint is kept once it is at least the emergency step
+        // (a smaller planner charge is topped up to it).
+        let (w, _) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 3500, "charge".into());
+        assert!(w >= 2000, "w={w}");
+        // Below the floor, a small planned charge is replaced by the emergency
+        // step (which is what actually climbs back at any price).
+        c.emergency_charge_enabled = false;
+        let (w, r) = defend_absolute_min(&c, &state_with_battery(6.0), 170.0, 900, "charge".into());
+        assert_eq!((w, r.as_str()), (900, "charge"));
+    }
+
+    #[test]
     fn absolute_min_leaves_charge_and_above_floor_alone() {
         let c = cfg_with("idle");
         // Charging setpoints pass through untouched.
@@ -1580,6 +1705,28 @@ mod tests {
         let mut s2 = state_with_soc(50.0);
         s2.grid.net_w = 800.0;
         assert_eq!(compute_setpoint(&c, &s2).0, 0);
+    }
+
+    #[test]
+    fn ev_fuse_assist_covers_spikes_during_charging() {
+        let mut c = cfg_with("optimize");
+        c.ev_fuse_assist = true;
+        c.fuse_limit_a = 16.0;
+        c.fuse_margin_a = 1.0;
+        c.discharge_limit_w = 10000;
+        let mut s = state_with_soc(60.0);
+        s.meter.voltage_v = [230.0, 230.0, 230.0];
+        s.ev.charging_w = 8000.0;
+        // Budget = (16-1)*3*230 = 10350 W. Grid 12000 -> excess 1650 W.
+        s.grid.net_w = 12000.0;
+        assert_eq!(ev_fuse_assist(&c, &s), 1650);
+        // Under budget -> no assist.
+        s.grid.net_w = 9000.0;
+        assert_eq!(ev_fuse_assist(&c, &s), 0);
+        // Not charging -> no assist even over budget.
+        s.grid.net_w = 12000.0;
+        s.ev.charging_w = 0.0;
+        assert_eq!(ev_fuse_assist(&c, &s), 0);
     }
 
     #[test]

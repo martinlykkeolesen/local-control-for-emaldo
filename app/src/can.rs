@@ -49,7 +49,10 @@ impl CanSocket {
     pub(crate) fn open(iface: &str) -> Result<CanSocket, String> {
         let fd = unsafe { libc::socket(AF_CAN, libc::SOCK_RAW, CAN_RAW) };
         if fd < 0 {
-            return Err(format!("socket(AF_CAN): {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "socket(AF_CAN): {}",
+                std::io::Error::last_os_error()
+            ));
         }
         let sock = CanSocket { fd };
         let ifindex = ifindex(fd, iface)?;
@@ -86,14 +89,7 @@ impl CanSocket {
             return Ok(None);
         }
         let mut buf = [0u8; 16];
-        let n = unsafe {
-            libc::recv(
-                self.fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
-                0,
-            )
-        };
+        let n = unsafe { libc::recv(self.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if n < 0 {
             return Err(format!("recv: {}", std::io::Error::last_os_error()));
         }
@@ -114,9 +110,7 @@ impl CanSocket {
         let dlc = data.len().min(8);
         buf[4] = dlc as u8;
         buf[8..8 + dlc].copy_from_slice(&data[..dlc]);
-        let n = unsafe {
-            libc::send(self.fd, buf.as_ptr() as *const libc::c_void, 16, 0)
-        };
+        let n = unsafe { libc::send(self.fd, buf.as_ptr() as *const libc::c_void, 16, 0) };
         if n < 0 {
             return Err(format!("send: {}", std::io::Error::last_os_error()));
         }
@@ -143,9 +137,17 @@ fn ifindex(fd: libc::c_int, iface: &str) -> Result<i32, String> {
     req.name[..iface.len()].copy_from_slice(iface.as_bytes());
     let rc = unsafe { libc::ioctl(fd, SIOCGIFINDEX, &mut req) };
     if rc != 0 {
-        return Err(format!("SIOCGIFINDEX {iface}: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "SIOCGIFINDEX {iface}: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    Ok(i32::from_ne_bytes([req.data[0], req.data[1], req.data[2], req.data[3]]))
+    Ok(i32::from_ne_bytes([
+        req.data[0],
+        req.data[1],
+        req.data[2],
+        req.data[3],
+    ]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,6 +285,12 @@ impl BakData {
     pub fn charging(&self) -> bool {
         self.state.get(2).map(|b| b & 0x40 != 0).unwrap_or(false)
     }
+    /// Proactive current-limiting mode (BAK state block 6 byte[3], read by
+    /// the vendor `GetCurrentLimitingMode`): 1 = limiter on (20 A cap), 0 =
+    /// off. None when the state block was not in the report.
+    pub fn current_limiting(&self) -> Option<bool> {
+        self.state.get(3).map(|b| *b != 0)
+    }
 }
 
 fn be16(d: &[u8], o: usize) -> Option<u16> {
@@ -306,7 +314,9 @@ pub fn parse_bak_tlv(data: &[u8]) -> Option<BakData> {
         match typ {
             1 => {
                 out.cells_mv = d
-                    .as_chunks::<2>().0.iter()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
             }
@@ -378,7 +388,10 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
     } else {
         (
             bak.temps_c.iter().cloned().fold(f64::INFINITY, f64::min),
-            bak.temps_c.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            bak.temps_c
+                .iter()
+                .cloned()
+                .fold(f64::NEG_INFINITY, f64::max),
         )
     };
     Some(CanBattery {
@@ -398,6 +411,7 @@ pub fn parse_battery_cells(m: &DinMessage) -> Option<CanBattery> {
         temp_max_c: tmax,
         charge_mos_open: bak.charge_mos_open(),
         charging: bak.charging(),
+        current_limiting: bak.current_limiting().unwrap_or(false),
         last_seen: crate::telemetry::now_unix(),
     })
 }
@@ -445,13 +459,31 @@ pub fn apply_bank(b: &mut crate::telemetry::BatteryState, packs: &[CanBattery]) 
     b.current_a = current_a;
     b.power_w = b.voltage_v * current_a;
     b.charge_blocked = packs.iter().any(|p| p.charge_mos_open);
-    let tmin = packs.iter().map(|p| p.temp_min_c).fold(f64::INFINITY, f64::min);
+    let tmin = packs
+        .iter()
+        .map(|p| p.temp_min_c)
+        .fold(f64::INFINITY, f64::min);
     let tmax = packs
         .iter()
         .map(|p| p.temp_max_c)
         .fold(f64::NEG_INFINITY, f64::max);
     if tmin.is_finite() && tmax.is_finite() && tmax > 0.0 {
         b.temp_c = (tmin + tmax) / 2.0;
+    }
+    if tmin.is_finite() {
+        b.temp_min_c = tmin;
+    }
+    if tmax.is_finite() {
+        b.temp_max_c = tmax;
+    }
+    let cells: Vec<u16> = packs
+        .iter()
+        .flat_map(|p| [p.cell_min_mv, p.cell_max_mv])
+        .filter(|v| *v > 0)
+        .collect();
+    if let (Some(mn), Some(mx)) = (cells.iter().min(), cells.iter().max()) {
+        b.cell_min_mv = *mn;
+        b.cell_max_mv = *mx;
     }
     let soh: f64 = packs.iter().map(|p| p.health_percent as f64).sum::<f64>() / n;
     b.soh_percent = soh;
@@ -708,6 +740,7 @@ mod tests {
             temp_max_c: 20.0,
             charge_mos_open: false,
             charging: false,
+            current_limiting: false,
             last_seen: 0,
         };
         let packs = vec![
@@ -720,12 +753,24 @@ mod tests {
         assert!((b.soc_percent - 66.0).abs() < 0.1, "soc {}", b.soc_percent);
         assert!((b.voltage_v - 52.280).abs() < 0.01);
         assert!((b.current_a + 21.64).abs() < 0.01);
-        assert!(b.power_w < -1000.0 && b.power_w > -1300.0, "p {}", b.power_w);
+        assert!(
+            b.power_w < -1000.0 && b.power_w > -1300.0,
+            "p {}",
+            b.power_w
+        );
         assert!((b.temp_c - 15.0).abs() < 0.01);
         assert_eq!(b.modules, 3);
         // 10 mAh units x measured pack voltage: ~5.15 kWh per pack.
-        assert!((b.capacity_wh - 15471.0).abs() < 20.0, "cap {}", b.capacity_wh);
-        assert!((b.remaining_wh - 10210.0).abs() < 20.0, "rem {}", b.remaining_wh);
+        assert!(
+            (b.capacity_wh - 15471.0).abs() < 20.0,
+            "cap {}",
+            b.capacity_wh
+        );
+        assert!(
+            (b.remaining_wh - 10210.0).abs() < 20.0,
+            "rem {}",
+            b.remaining_wh
+        );
     }
 
     #[test]

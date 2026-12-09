@@ -49,6 +49,21 @@ pub struct BatteryState {
     /// Any pack reports its charge MOS open (BAK state block 6): the bank
     /// accepts no charge current until the MOS is re-asserted closed.
     pub charge_blocked: bool,
+    /// Coldest of the six per-pack temperature channels (BAK block 5).
+    #[serde(default)]
+    pub temp_min_c: f64,
+    /// Hottest per-pack channel.
+    #[serde(default)]
+    pub temp_max_c: f64,
+    /// Lowest cell voltage of any pack (mV; 0 = unknown).
+    #[serde(default)]
+    pub cell_min_mv: u16,
+    /// Highest cell voltage of any pack (mV; 0 = unknown).
+    #[serde(default)]
+    pub cell_max_mv: u16,
+    /// The packs' proactive current-limiting mode is on (20 A pack cap).
+    #[serde(default)]
+    pub current_limiting: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -97,6 +112,26 @@ pub struct PolicyInfo {
     /// optimize.
     #[serde(default)]
     pub planner: String,
+}
+
+/// Battery-protection derating state (derate.rs): the level actually applied
+/// to the last setpoint and why. `level` is the binding 0..100 factor
+/// (100 = unconstrained), `limit` is the reason summary.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DerateInfo {
+    pub enabled: bool,
+    /// 0..100, the weaker of the charge/discharge factors.
+    pub level: i32,
+    pub charge_percent: i32,
+    pub discharge_percent: i32,
+    pub charge_blocked: bool,
+    pub discharge_blocked: bool,
+    /// Requested setpoint before derating (W, + = charge).
+    pub requested_w: i32,
+    /// Applied setpoint after derating.
+    pub applied_w: i32,
+    /// Human-readable limit reasons (empty = no limit).
+    pub limit: String,
 }
 
 /// Inverter sleep state (sleep.rs), driven by the optimizer's sleep slots.
@@ -157,6 +192,10 @@ pub struct CanBattery {
     /// BAK state block 6: pack is currently taking charge current.
     #[serde(default)]
     pub charging: bool,
+    /// BAK state block 6 byte[3]: proactive current-limiting mode on (20 A
+    /// cap). `None` when the pack did not report its state block.
+    #[serde(default)]
+    pub current_limiting: bool,
     pub last_seen: u64,
 }
 
@@ -221,11 +260,44 @@ pub struct MeterState {
     pub export_w: f64,
     /// Signed net (+ = import).
     pub net_w: f64,
+    /// Smoothed signed net over the last few 2 s samples (+ = import), with a
+    /// fast reset on large real steps. Use this for control decisions; the raw
+    /// `net_w` is kept for fast spike detection. (Smoothing from Joel Agrell's
+    /// fork.)
+    pub net_w_avg: f64,
     pub freq_hz: f64,
     /// Local day the counters cover.
     pub day: String,
     pub import_kwh: f64,
     pub export_kwh: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EvState {
+    pub available: bool,
+    pub updated_at: u64,
+    pub online: bool,
+    pub state: u8,
+    /// The gun reports its ready/active state (`0x02`), i.e. a session can run.
+    /// Idle with no car reports `0x00`.
+    pub ready: bool,
+    /// Charging power measured by the gun (Σ phase V·I), 0 when not charging.
+    pub charging_w: f64,
+    /// Amperes the main-fuse limiter allows right now (house load already
+    /// subtracted), independent of mode. `None`/0 when no fuse is configured.
+    pub fuse_headroom_a: u8,
+    pub max_current_a: u8,
+    pub serial: String,
+    pub version: String,
+    pub last_error: String,
+    pub session: String,
+    pub target_current_a: u8,
+    pub desired_current_a: u8,
+    pub blocked_reason: String,
+    pub auto: bool,
+    /// Charge mode: manual | pv_excess | cheapest.
+    pub mode: String,
+    pub session_started_at: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -254,11 +326,15 @@ pub struct State {
     pub prices: PricesState,
     pub solar: SolarState,
     pub meter: MeterState,
+    #[serde(default)]
+    pub ev: EvState,
     pub faults: Vec<String>,
     pub policy: PolicyInfo,
     pub control: ControlInfo,
     #[serde(default)]
     pub sleep: SleepInfo,
+    #[serde(default)]
+    pub derate: DerateInfo,
     /// Raw register windows keyed by block name (e.g. "0x0fa0"),
     /// hex-encoded, for the web UI's raw-registers view and map validation.
     pub raw: BTreeMap<String, String>,
@@ -317,6 +393,70 @@ pub fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Small noise filter for a power signal: median-of-3 (drops a lone spike or
+/// dropout) blended with a 3-sample moving average, with a fast reset when the
+/// value steps by more than `STEP_W` so genuine load changes are not delayed.
+/// Median-only mode (`mean=false`) avoids double-filtering lag on derived
+/// signals. Ported from Joel Agrell's fork (`SignalFilter`) for the grid,
+/// battery and PV readings.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // reusable; produced here, wired to signals incrementally
+pub struct SignalFilter {
+    window: std::collections::VecDeque<f64>,
+    mean: bool,
+}
+impl Default for SignalFilter {
+    fn default() -> Self {
+        Self {
+            window: std::collections::VecDeque::new(),
+            mean: true,
+        }
+    }
+}
+#[allow(dead_code)] // reusable; wired to signals incrementally
+impl SignalFilter {
+    pub fn new(mean: bool) -> Self {
+        Self {
+            window: std::collections::VecDeque::new(),
+            mean,
+        }
+    }
+    pub fn push(&mut self, x: f64) -> f64 {
+        const STEP_W: f64 = 400.0;
+        // Confirm a big step with a 2nd agreeing sample before resetting, so a
+        // single bad reading does not jump the output.
+        if let Some(&last) = self.window.back() {
+            if (x - last).abs() > STEP_W {
+                // second big sample in a row -> real step, drop history
+                if self.window.len() >= 2
+                    && (self.window[self.window.len() - 2] - last).abs() > STEP_W
+                {
+                    self.window.clear();
+                }
+            }
+        }
+        self.window.push_back(x);
+        while self.window.len() > 3 {
+            self.window.pop_front();
+        }
+        let mut v: Vec<f64> = self.window.iter().copied().collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = v[v.len() / 2];
+        if !self.mean || v.len() < 3 {
+            return median;
+        }
+        // Blend median with the mean only when the samples agree (no single
+        // wild outlier); otherwise trust the median so one spike is rejected.
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let spread = v[v.len() - 1] - v[0];
+        if spread.abs() > 0.5 * mean.abs().max(400.0) {
+            median
+        } else {
+            (median + mean) / 2.0
+        }
+    }
 }
 
 struct Inner {
@@ -447,5 +587,25 @@ mod derive_load_tests {
         st.pv.power_w = 800.0;
         st.grid.net_w = -100.0; // exporting
         assert!((addition_w(&st) - (800.0 - 100.0 - 1222.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn signal_filter_drops_a_single_spike() {
+        let mut f = SignalFilter::default();
+        assert!((f.push(1000.0) - 1000.0).abs() < 1.0);
+        assert!((f.push(1000.0) - 1000.0).abs() < 1.0);
+        // one wild spike is filtered out by the median
+        let out = f.push(9000.0);
+        assert!(out < 2000.0, "single spike should be damped: {out}");
+    }
+
+    #[test]
+    fn signal_filter_reacts_to_a_sustained_step() {
+        let mut f = SignalFilter::default();
+        f.push(1000.0); f.push(1000.0); f.push(1000.0);
+        // two big samples in a row -> real step, window resets, output follows
+        f.push(5000.0);
+        let out = f.push(5000.0);
+        assert!(out > 4000.0, "sustained step should be followed: {out}");
     }
 }

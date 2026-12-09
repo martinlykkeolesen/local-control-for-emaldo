@@ -16,6 +16,8 @@ pub struct CmdCtx {
     pub telem: Arc<TelemStore>,
     pub ctrl: Arc<Controller>,
     pub walk: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>>,
+    pub ev: Option<crate::ev_ctrl::Hub>,
+    pub source: &'static str,
 }
 
 /// Home Assistant sends the bare value on a `cmd_t` (`20`, `auto`), while the
@@ -44,6 +46,9 @@ fn scalar_arg(cmd: &str, args: &serde_json::Value) -> serde_json::Value {
     let key = match cmd {
         "set_reserve" => "percent",
         "set_charge_limit" | "set_discharge_limit" | "set_grid_limit" => "watts",
+        "ev_set_current" => "amps",
+        "ev_mode" => "mode",
+        "ev_switch" => "action",
         "set_mode" => "mode",
         _ => return args.clone(),
     };
@@ -149,6 +154,54 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
             }
             update_config(ctx, |c| c.policy.reserve_percent = pct)?;
             Ok(format!("reserve set to {pct}%"))
+        }
+        "ev_start" | "ev_stop" | "ev_set_current" => {
+            let hub = ctx
+                .ev
+                .as_ref()
+                .ok_or("ev controller not running (hardware.ev_enabled is false)")?;
+            let action = match cmd {
+                "ev_start" => crate::ev_ctrl::Action::Start,
+                "ev_stop" => crate::ev_ctrl::Action::Stop,
+                _ => crate::ev_ctrl::Action::SetCurrent,
+            };
+            let amps = match args["amps"].as_u64() {
+                Some(a) => a as u8,
+                None => 0,
+            };
+            if cmd == "ev_set_current" && amps == 0 {
+                return Err("missing amps".into());
+            }
+            let wait = std::time::Duration::from_millis(
+                ctx.cfg.get().hardware.ev_timeout_ms.max(100).saturating_mul(4) + 2000,
+            );
+            hub.request(action, amps, ctx.source, wait)
+        }
+        "ev_switch" => {
+            let hub = ctx
+                .ev
+                .as_ref()
+                .ok_or("ev controller not running (hardware.ev_enabled is false)")?;
+            let action = match args["action"].as_str() {
+                Some("start") => crate::ev_ctrl::Action::Start,
+                Some("stop") => crate::ev_ctrl::Action::Stop,
+                other => return Err(format!("invalid ev switch payload {other:?}")),
+            };
+            let wait = std::time::Duration::from_millis(
+                ctx.cfg.get().hardware.ev_timeout_ms.max(100).saturating_mul(4) + 2000,
+            );
+            hub.request(action, 0, ctx.source, wait)
+        }
+        "ev_mode" => {
+            let mode = args["mode"].as_str().ok_or("missing mode (manual|pv_excess|cheapest)")?;
+            let normalized = match mode {
+                "auto" | "pv_excess" | "surplus" => "pv_excess",
+                "manual" => "manual",
+                "cheapest" => "cheapest",
+                other => return Err(format!("invalid ev mode {other:?} (manual|pv_excess|cheapest)")),
+            };
+            update_config(ctx, |c| c.hardware.ev_charge_mode = normalized.to_string())?;
+            Ok(format!("ev mode set to {normalized}"))
         }
         "set_grid_limit" => {
             let w = args["watts"].as_i64().ok_or("missing watts")?;
@@ -268,7 +321,20 @@ pub fn dispatch(cmd: &str, args: &serde_json::Value, ctx: &CmdCtx) -> Result<Str
         "write_register" => {
             let reg = parse_u16(&args["register"])?;
             let value = args["value"].as_i64().ok_or("missing value")? as i32;
-            ctx.ctrl.request(reg, value, "api", "api write_register");
+            // A setpoint write to 0x0FD8 also passes the protection derating
+            // (temperature/cell-voltage/SOC), like any policy setpoint.
+            if reg == crate::regs::hs_control::MAX_POWER {
+                let v = ctx.ctrl.request_system_derated(value, "api", "api write_register");
+                if v.clamped {
+                    return Ok(format!(
+                        "{reg:#06x}={value} derated to {} W ({}) and queued (gated by control)",
+                        v.watts,
+                        v.summary()
+                    ));
+                }
+            } else {
+                ctx.ctrl.request(reg, value, "api", "api write_register");
+            }
             Ok(format!("write {reg:#06x}={value} queued (gated by control)"))
         }
         // Read-only holding-register read (fc 0x03) for window validation.

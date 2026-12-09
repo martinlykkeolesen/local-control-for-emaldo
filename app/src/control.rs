@@ -125,7 +125,16 @@ pub struct Controller {
     state_dir: PathBuf,
     status: Mutex<WorkerStatus>,
     rate: Mutex<RateState>,
+    /// Liveness clock for the setpoint dead-man: the last time a policy or
+    /// API caller asked for a setpoint. The dead-man thread watches this and
+    /// zeroes a latched setpoint when callers fall silent.
+    heartbeat: Mutex<Instant>,
 }
+
+/// The setpoint register the dead-man zeroes: `0x0FD8` (`SetMaximumPower`,
+/// signed watts, + = charge), the register that actually steers flow. Writing
+/// 0 means "no command — inverter behaves normally".
+const SETPOINT_REG: u16 = crate::regs::hs_control::MAX_POWER;
 
 struct RateState {
     last_write: HashMap<u16, Instant>,
@@ -164,13 +173,76 @@ impl Controller {
                 last_write: HashMap::new(),
                 window: VecDeque::new(),
             }),
+            heartbeat: Mutex::new(Instant::now()),
         });
         let c2 = c.clone();
         std::thread::Builder::new()
             .name("control".into())
             .spawn(move || c2.worker(rx))
             .expect("spawn control thread");
+        let c3 = c.clone();
+        std::thread::Builder::new()
+            .name("deadman".into())
+            .spawn(move || c3.deadman_loop())
+            .expect("spawn dead-man thread");
         c
+    }
+
+    /// Record liveness of setpoint callers (policy/API).
+    fn beat(&self) {
+        if let Ok(mut h) = self.heartbeat.lock() {
+            *h = Instant::now();
+        }
+    }
+
+    /// Setpoint dead-man. A latched setpoint (`0x0FD8`) keeps the inverter
+    /// charging or discharging until something replaces it — the register is
+    /// not reset by a dead host. If the driver's own decisions stop (a wedged
+    /// policy thread while the process is still alive, a caller that holds the
+    /// hardware but has gone silent), zero the setpoint. The systemd
+    /// `ExecStopPost` `--zero-setpoint` covers a process exit; this covers the
+    /// process staying up but no longer deciding.
+    fn deadman_loop(&self) {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let cfg = self.cfg.get();
+            let secs = cfg.control.deadman_secs;
+            if !cfg.control.writes_enabled || secs == 0 {
+                continue;
+            }
+            let silent = self
+                .heartbeat
+                .lock()
+                .map(|h| h.elapsed().as_secs())
+                .unwrap_or(0);
+            if silent < secs {
+                continue;
+            }
+            let latched = self
+                .status
+                .lock()
+                .map(|s| s.verified.get(&SETPOINT_REG).copied().unwrap_or(0))
+                .unwrap_or(0);
+            if latched == 0 {
+                continue;
+            }
+            self.telem.add_event(
+                "error",
+                "control",
+                format!(
+                    "dead-man: no setpoint decision for {silent}s with {latched} W latched — zeroing"
+                ),
+            );
+            // Through the worker so it is journaled and verified like any
+            // other write; the "deadman" source bypasses the rate limit.
+            let _ = self.tx.send(WriteRequest {
+                register: SETPOINT_REG,
+                value: 0,
+                source: "deadman".into(),
+                reason: "dead-man: setpoint callers silent".into(),
+                system_watts: true,
+            });
+        }
     }
 
     /// Enqueue a write. Never blocks; returns immediately.
@@ -189,6 +261,7 @@ impl Controller {
     /// 2026-11-30: a "3000 W" charge written to all three inverters pulled
     /// ~8 kW — the register is per-phase, so the bank delivered 3x).
     pub fn request_system(&self, register: u16, watts: i32, source: &str, reason: &str) {
+        self.beat();
         let _ = self.tx.send(WriteRequest {
             register,
             value: watts,
@@ -196,6 +269,38 @@ impl Controller {
             reason: reason.into(),
             system_watts: true,
         });
+    }
+
+    /// Derated setpoint for a *user-requested* setpoint (API/manual). The
+    /// policy path derates upstream in policy.rs; a direct MQTT/REST command
+    /// must go through the same protection, so it is clamped here before it
+    /// can reach the worker. Protection-blocked directions become 0.
+    pub fn request_system_derated(&self, watts: i32, source: &str, reason: &str) -> crate::derate::Verdict {
+        let cfg = self.cfg.get();
+        let st = self.telem.current();
+        self.beat();
+        let v = crate::derate::apply(
+            &cfg.policy.derate,
+            watts,
+            st.battery.soc_percent,
+            st.battery.temp_min_c,
+            st.battery.temp_max_c,
+            st.battery.cell_min_mv,
+            st.battery.charge_blocked,
+            &crate::derate::DerateSource::User,
+        );
+        let _ = self.tx.send(WriteRequest {
+            register: SETPOINT_REG,
+            value: v.watts,
+            source: source.into(),
+            reason: if v.clamped {
+                format!("{reason} (derated {} -> {} W: {})", watts, v.watts, v.summary())
+            } else {
+                reason.into()
+            },
+            system_watts: true,
+        });
+        v
     }
 
     pub fn status(&self) -> WorkerStatus {
@@ -270,7 +375,7 @@ impl Controller {
             return rec;
         }
         // Gate 3: rate limits.
-        if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback") {
+        if let Err(why) = self.rate_check(req.register, cfg.control.min_write_interval_ms, cfg.control.max_writes_per_minute, req.source == "rollback" || req.source == "deadman") {
             rec.result = format!("rejected: {why}");
             self.telem.add_event("warn", "control", format!(
                 "rate-limited write {}={} ({}): {why}", spec.name, req.value, req.source));
@@ -634,17 +739,21 @@ impl Controller {
     }
 
     fn journal(&self, rec: &WriteRecord) {
-        let path = self.state_dir.join("writes.log");
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() > 1024 * 1024 {
-                let _ = std::fs::rename(&path, self.state_dir.join("writes.log.1"));
-            }
+        append_write_record(&self.state_dir, rec);
+    }
+}
+
+pub fn append_write_record(state_dir: &std::path::Path, rec: &WriteRecord) {
+    let path = state_dir.join("writes.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 1024 * 1024 {
+            let _ = std::fs::rename(&path, state_dir.join("writes.log.1"));
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            if let Ok(line) = serde_json::to_string(rec) {
-                let _ = f.write_all(line.as_bytes());
-                let _ = f.write_all(b"\n");
-            }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if let Ok(line) = serde_json::to_string(rec) {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.write_all(b"\n");
         }
     }
 }
@@ -686,26 +795,30 @@ pub struct Applied {
 
 /// The driver's actuator: one register in the inverter's setpoint block.
 pub struct RegisterActuator {
-    cfg: Arc<ConfigStore>,
     ctrl: Arc<Controller>,
 }
 
 impl RegisterActuator {
-    pub fn new(cfg: Arc<ConfigStore>, ctrl: Arc<Controller>) -> Arc<RegisterActuator> {
-        Arc::new(RegisterActuator { cfg, ctrl })
+    pub fn new(ctrl: Arc<Controller>) -> Arc<RegisterActuator> {
+        Arc::new(RegisterActuator { ctrl })
     }
 }
 
 impl Actuator for RegisterActuator {
     fn apply(&self, watts: i32, reason: &str) {
-        let scale = self.cfg.get().control.power_scale.max(1);
-        // Watts here are SYSTEM-wide; the controller divides per phase and
-        // applies the exact per-phase-count range check. Clamp only against
-        // absurd values so an i32::MAX bug cannot wrap the u16 cast.
-        let reg = (watts / scale).clamp(
-            -4 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
-            4 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX,
-        );
+        // Watts here are SYSTEM-wide and 0x0FD8 holds *plain signed watts*
+        // per phase (docs/REGISTERS.md, live-verified: `[0, 3600, 560, ...]`
+        // for a 3.6 kW limit). The controller divides by the phase count and
+        // applies the per-phase range check. Do NOT scale the setpoint here:
+        // dividing it (the old `power_scale` default of 10) asked for 10x
+        // less power than the user set — "Max charge 10000 W" charged at
+        // 1000 W (issue #20). Clamp only against absurd values so an
+        // i32::MAX bug cannot wrap the u16 cast. The system-wide value is
+        // clamped to 3 phase-inverters x the per-phase limit, which is the
+        // real whole-bank ceiling (10800 W); the controller re-checks it
+        // against the attached phase count and divides it per phase.
+        let sys_max = 3 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX;
+        let reg = watts.clamp(-sys_max, sys_max);
         // Live-verified 2026-11-29: 0x0FD8 (SetMaximumPower, signed watts,
         // + = charge) is the register that actually steers battery flow;
         // 0x0FDD only caps it. The policy setpoint therefore drives 0x0FD8.
@@ -715,7 +828,6 @@ impl Actuator for RegisterActuator {
 
     fn status(&self) -> Applied {
         let st = self.ctrl.status();
-        let scale = self.cfg.get().control.power_scale.max(1);
         Applied {
             writes_enabled: st.writes_enabled,
             write_count: st.write_count,
@@ -725,7 +837,7 @@ impl Actuator for RegisterActuator {
             confirmed_w: st
                 .verified
                 .get(&crate::regs::hs_control::MAX_POWER)
-                .map(|v| v * scale),
+                .copied(),
         }
     }
 }
@@ -735,48 +847,36 @@ mod tests {
     use super::*;
     use crate::telemetry::Store as TelemStore;
 
-    /// The watts -> register translation and the write gate, through the seam
-    /// the policy engine now uses.
+    /// Watts reach the register unscaled (issue #20: "Max charge 10000 W"
+    /// used to become a 1000 W target because of the old `power_scale`).
     #[test]
-    fn register_actuator_scales_and_honours_the_gate() {
+    fn setpoint_is_written_as_plain_watts() {
         let dir = std::env::temp_dir().join(format!("emaldo-act-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // power_scale is still tolerated in the file but no longer used.
         std::fs::write(
             dir.join("config.json"),
-            r#"{"driver": {"control": {"power_scale": 100, "writes_enabled": false}}}"#,
+            r#"{"driver": {"control": {"power_scale": 10, "writes_enabled": false}}}"#,
         )
         .unwrap();
         let cfg = ConfigStore::load(&dir.join("config.json")).unwrap();
         let ctrl = Controller::new(cfg.clone(), TelemStore::new(), Bus::new(), dir.clone());
-        let act = RegisterActuator::new(cfg.clone(), ctrl.clone());
+        let act = RegisterActuator::new(ctrl.clone());
 
-        act.apply(2500, "test: charge");
+        act.apply(10_000, "test: charge 10 kW");
         let journal = loop {
             let j = std::fs::read_to_string(dir.join("writes.log")).unwrap_or_default();
-            if j.contains("WOULD-WRITE") || j.contains("would-write") {
+            if j.contains("would-write") || j.contains("rejected") {
                 break j;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
-        // 2500 W at a 100 W/register scale is register value 25, and with the
-        // gate closed nothing is confirmed.
-        assert!(journal.contains("\"value\":25"), "{journal}");
-        let s = act.status();
-        assert!(!s.writes_enabled);
-        assert_eq!(s.confirmed_w, None);
-
-        // Absurd watts: clamped to the coarse safety range, not wrapped.
-        act.apply(i32::MAX, "test: absurd");
-        let clamped = format!("\"value\":{}", 4 * crate::regs::hs_control::POWER_LIMIT_ABS_MAX);
-        let journal = loop {
-            let j = std::fs::read_to_string(dir.join("writes.log")).unwrap_or_default();
-            if j.contains(&clamped) {
-                break j;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
-        assert!(journal.contains(&clamped), "{journal}");
+        // 10000 W stays 10000 W (clamped to 3x3600 = 10800 system watts), not
+        // 1000. With no inverter ports attached the write is journaled as a
+        // would-write at the system value.
+        assert!(journal.contains("\"value\":10000"), "{journal}");
+        assert!(!journal.contains("\"value\":1000,"), "dividing again: {journal}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

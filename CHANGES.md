@@ -1,16 +1,153 @@
+## v0.17.0 — 2026-12-09
+
+- **Fixed: power setpoints were written 10x too small (issue #20).** A
+  leftover bench-model factor (`control.power_scale`, default 10) divided
+  every setpoint before it reached `0x0FD8`, so "Max charge 10000 W" charged
+  at ~1000 W while the status line still showed 10.0 kW. The register holds
+  plain signed watts (live-verified), so the setpoint is now written
+  unscaled; `power_scale` is deprecated and ignored (still parsed for old
+  configs). The whole-bank ceiling is the physical three-phase maximum,
+  3 × 3.6 kW = 10800 W; the Max charge/discharge inputs in the Plan tab are
+  clamped to it.
+- **Proactive current limiting (BAK pack-local cap).** The packs expose a
+  pack-local current cap; the CAN poller now toggles it from the measured
+  bank current with hysteresis (`policy.derate.proactive_current_limit`,
+  trip/release A + hold-off), decoding the pack's state into
+  `battery/current_limiting`. Logged and published as a "Proactive current
+  limiting" binary sensor. Independent of — and in front of — the inverter
+  setpoint.
+- **All protection settings are in the web UI.** Settings → Battery /
+  hardware now edits the whole `policy.derate` block (temperature bands,
+  SOC taper/full/empty, cell-voltage band, rated power ceilings, current
+  limit trip/release/hold-off and the master switches) and the
+  `control.deadman_secs`, next to reserve and absolute min. Previously only
+  a subset was reachable through the page.
+
+## v0.16.0 — 2026-12-08
+
+- **Ported from Joel Agrell's fork:** 2 s meter polling with a smoothed
+  `meter.net_w_avg` (the EV fuse limiter now reacts to house spikes ~7× faster),
+  a reusable `telemetry::SignalFilter` (median-of-3 + moving average), the
+  Open-Meteo azimuth fix (compass → −180..180), and an **EV transient fuse
+  assist** (`policy.ev_fuse_assist`): during charging the battery discharges a
+  grid-import spike for the seconds the EV takes to ramp down, so house + EV
+  stays under the main fuse. Per-phase steering, house-follow damping and
+  sleep/UI extras are referenced in CREDITS.md for later.
+- **EV charging now works end to end (driver role).** The EV-gun board is
+  powered by the inverter **AC output**, enabled with Modbus FC16 `0x0FD3=1`
+  (`ToggleAlternatingCurrent`) — separate from the MCU sysfs `inverter_*` run
+  switches. A Start (or auto mode wanting charge) enters a **Waking** phase that
+  drives the sysfs rail + EV LEDs, writes `0x0FD3=1` to every inverter
+  (`bus::enable_ac_output_all`, ported from Joel Agrell's fork) each tick, waits
+  ~5 s, then starts the gun once the inverters are healthy. Verified live: a
+  car charged at 12 A three-phase (~8.2 kW). Sleep does not drop the rail while
+  a session is active. CLI consolidated under `lce ev start|stop|probe|ac-enable
+  |set-current N` and `lce probe mcu|can|rs485|…` (legacy flags still work).
+  Credits: see CREDITS.md.
+- **Battery-protection derating (driver role).** Every setpoint now passes a
+  protection clamp before it reaches the inverter (`app/src/derate.rs`, applied
+  in `policy.rs` and for direct MQTT/REST setpoints). Pack temperature (lowest
+  and highest of the six channels), SOC and lowest cell voltage derate charge
+  and discharge in bands around hard limits and block the unsafe direction
+  outright (charge MOS open blocks charging); whole-bank `max_charge_w` /
+  `max_discharge_w` bound a bad request. Conservative defaults in
+  `policy.derate`; each derated setpoint is logged and the level/reasons are
+  published on MQTT (`derate/*`) and shown in the web UI. The bridge role is
+  unchanged — the vendor app remains the controller and does its own derating
+  there.
+- **Setpoint dead-man.** `control.deadman_secs` (default 120 s): if no policy
+  or API setpoint decision arrives while a non-zero setpoint is latched, the
+  controller zeroes `0x0FD8` (journaled + verified). Covers a process that
+  stays up but stops deciding; process exit remains covered by
+  `ExecStopPost lce --zero-setpoint`, which now also tries the present
+  `ttyCH9344USB*` nodes after a port renumbering.
+- **New accounting in telemetry/MQTT.** Per-pack `temp_min_c`/`temp_max_c` and
+  `cell_min_mv`/`cell_max_mv` are surfaced from `BatteryState`; HA discovery
+  gains the hottest-pack temperature, a battery power-limit sensor, the limit
+  reason, and two "problem" binary sensors for blocked charge/discharge.
+
+## v0.15.0 — 2026-12-08
+
+- **EV charging in the app.** A dedicated **EV charging tab** (driver role) with
+  live status (session, state, power, current, fuse headroom), Start/Stop, and a
+  current slider; the same controls over REST (`GET/POST /api/v1/ev`) and MQTT.
+  A **main-fuse limiter** keeps house load + EV under the grid connection:
+  `hardware.ev_grid_fuse_a` (per phase, e.g. 16 A) with a
+  `hardware.ev_fuse_reserve_a` safety margin (**default 2 A**) — both in
+  Settings. Every poll the EV current is set to `min(requested, fuse − margin
+  − house)`; it drops as the house load rises and returns when it falls, and
+  stops when no room is left. Verified live on a 3-phase unit: a kettle step
+  throttled the EV from 11 A down and back. Session state is re-adopted after a
+  driver restart (previously an orphaned session could not be throttled or
+  stopped), and `stop` always sends the frame when the gun is drawing. The car's
+  own charge limit is authoritative (commanded 8 A, car drew 6 A) and its SOC/
+  kWh target is not in the protocol, so charge completion is detected from the
+  current falling to ~0. EV **charge modes** in the tab: *manual*, *PV excess
+  only* (never buy grid power for the car) and *cheapest hours* (deliver a kWh
+  target by a "ready by" time, from the price forecast), plus **auto-start on
+  plug-in vs. wait for the Start button** and a **max-current cap**. The house
+  load is derived from PV + grid − battery (not grid − EV), so the fuse limiter
+  stays correct at night when the battery discharges.
+- EV groundwork, all behind the default-off `hardware.ev_enabled`
+  (`docs/EV_PROTOCOL.md`): the charger's serial client
+  (`01 04 00 rr`-style frames, CRC high byte first — the reverse of the
+  Modbus order used on the inverter and meter ports), a session controller
+  with surplus auto-charging, manual start/stop/current, grid-import and
+  inverter-health interlocks, a transport watchdog and a port lock;
+  commands over CLI, web (`GET/POST /api/v1/ev`) and MQTT (`cmd/ev_*`) with
+  Home Assistant entities once the charger answers; every EV command lands
+  in the write journal.
+- EV client corrected against the first real-hardware capture (2026-12-08,
+  cable in, no car): `0x34` is the **firmware** record and `0x35` the
+  **serial** (they were swapped); the status read no longer requires the gun
+  to report the active state `0x02` — an idle gun answers `0x00` and still
+  serves state, max current and error, so `lce --ev-probe` now succeeds on a
+  healthy idle charger; the status block (`0x06`) and the six measurement
+  records (`0x00`..`0x05`) are read best-effort and only appear once a
+  session is active, so an idle probe is not failed by their absence; the
+  error record is a single byte on the real gun and is zero-padded.
+  Telemetry now carries `ev.ready` (the gun's `0x02` state).
+- **EV charging proven on real hardware (2026-12-08):** a car charged at 6 A
+  three-phase (~228 V, ~6 A/phase, ~4.0 kW) driven directly by the gun
+  control (set current → start), with the MCU dead and the vendor app
+  stopped. The six measurement records are decoded — `0x00/02/04` are the
+  L1/L2/L3 voltages and `0x01/03/05` the currents, each a big-endian
+  IEEE-754 f32 — and `GunStatus::power_w()` sums V·I into `ev.charging_w`.
+  The start write's `ff ff` ACK is **not** a refusal (it is the normal
+  write-ACK, same as stop); a start now only errors on an all-`ff` *data*
+  reply. **To start:** set the current first (moves the gun to state `0x02`),
+  then start — starting without setting current is ignored. The vendor app
+  itself never starts on its own: it waits for a cloud EV-mode command
+  (`0x29`/`0x31`). Full details in `docs/EV_PROTOCOL.md`. A live overnight run
+  of the auto modes against a real car remains to be observed.
 # Changelog
 
 Dated entries, newest first.
 
-## Unreleased
+## v0.14.0 — 2026-12-07
 
-- **History chart:** 48 hours by default; *Load older data…* reveals date
-  inputs and fetches only that span (`GET /api/v1/history/range`), cached in the
-  tab until reload. Ranges older than the raw window are drawn from the daily
-  roll-up. The chart now has SOC/time axes with power labels and drag-to-zoom
-  (double-click or *Fit selection* returns). The server routes on the path
-  without its query string (ranged requests previously 404'd); a test pins the
-  ISO-8601 parser for date inputs.
+The history view, finished: 48 hours by default, older periods on request, axes
+and zoom, a fixed set of date-field behaviours, plus a few fixes found along the
+way.
+
+- **48 hours by default.** The chart shows the last two days from the samples
+  the page already holds; nothing older is fetched until asked.
+- **Older data on request.** Pick From/To and *Show range*: only that span is
+  loaded (`GET /api/v1/history/range` — raw samples plus the daily roll-ups in
+  it) and kept in the tab until the next reload. Either side may be left empty
+  (the beginning / now); the fields start blank and are cleared on load, on
+  entering History and by *Last 48 hours*. Ranges older than the raw window are
+  drawn from the daily roll-up.
+- **Scales and zoom.** SOC labels and gridlines, one time axis with a single
+  granularity per span (hours below two days, dates from two days, months
+  beyond 60 days, at most ~one label per 72 px) and power labels; drag to zoom,
+  double-click or *Fit selection* to go back.
+- **Fixes:** the chart cache and plan-state flags are declared before first use
+  (the chart used to stay at "Building history…" with a ReferenceError); two
+  JavaScript `.max()` calls from Rust habits crashed the axis (chart never
+  drew); the server routes on the path without its query string, so ranged
+  requests no longer 404; a test pins the ISO-8601 parser used by the date
+  inputs.
 
 ## v0.13.0 — 2026-12-07
 

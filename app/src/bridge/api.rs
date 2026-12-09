@@ -66,15 +66,21 @@ enum Answer {
     Raw(Vec<u8>),
 }
 
-    impl Handler for Api {
+impl Handler for Api {
     fn handle(&self, req: &Req) -> Resp {
         let path = req.path.clone();
         self.bridge.hit(&path);
         let r = envelope::parse_request(&req.body);
         self.audit(req, &r);
 
+        if path.contains("dns-query") {
+            return crate::bridge::doh::resp(&req.body);
+        }
+
         if path.ends_with("/healthz") || path == "/healthz" {
-            return Resp::json(serde_json::to_vec(&json!({"ok": true, "mode": self.bridge.mode()})).unwrap());
+            return Resp::json(
+                serde_json::to_vec(&json!({"ok": true, "mode": self.bridge.mode()})).unwrap(),
+            );
         }
 
         // Connectivity probes (the app checks one of these before it dares to
@@ -139,11 +145,15 @@ impl Api {
     // Module (gm2) answers
     // ---------------------------------------------------------------------
 
-    fn module_result(&self, path: &str, r: &envelope::Request, peer: SocketAddr, body: &[u8]) -> Answer {
+    fn module_result(
+        &self,
+        path: &str,
+        r: &envelope::Request,
+        peer: SocketAddr,
+        body: &[u8],
+    ) -> Answer {
         let p = path.to_ascii_lowercase();
-        self.bridge
-            .app_seen
-            .store(unix_s(), Ordering::Relaxed);
+        self.bridge.app_seen.store(unix_s(), Ordering::Relaxed);
 
         if p.contains("e2e-bmt-login") {
             return Answer::Result(self.e2e_bmt_login(r, peer, path));
@@ -219,12 +229,18 @@ impl Api {
             self.bridge.note(
                 Level::Debug,
                 "metrics",
-                format!("upload payload is not JSON after the envelope ({} B); kept the head in {}", raw.len(), path.display()),
+                format!(
+                    "upload payload is not JSON after the envelope ({} B); kept the head in {}",
+                    raw.len(),
+                    path.display()
+                ),
             );
             return;
         }
         let Some(inner) = inner else { return };
-        let Ok(v) = serde_json::from_str::<Value>(inner) else { return };
+        let Ok(v) = serde_json::from_str::<Value>(inner) else {
+            return;
+        };
         let path = self.bridge.state_dir.join("metrics-last.json");
         let _ = crate::bridge::config::write_atomic(&path, v.to_string().as_bytes());
         let described = match &v {
@@ -260,12 +276,24 @@ impl Api {
         let (relay_host, util_host) = self.bridge.relay_hosts();
 
         // Learn what the module tells us about itself.
-        if let Some(inner) = r.json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+        if let Some(inner) = r
+            .json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
             self.capture_identity(&inner);
         }
         // The registration token also rides in the URL tail.
-        let tail = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
-        if tail.len() >= 16 && tail.matches('.').count() <= 2 && self.bridge.ident.get().reg_token != tail {
+        let tail = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if tail.len() >= 16
+            && tail.matches('.').count() <= 2
+            && self.bridge.ident.get().reg_token != tail
+        {
             let _ = self.bridge.ident.update(|i| i.reg_token = tail.clone());
         }
 
@@ -419,7 +447,8 @@ impl Api {
                 .get("version")
                 .and_then(|x| x.as_str())
                 .unwrap_or(APP_VERSION_DEFAULT);
-            let payload = serde_json::to_string(&json!({"version": v, "must": false, "url": ""})).unwrap();
+            let payload =
+                serde_json::to_string(&json!({"version": v, "must": false, "url": ""})).unwrap();
             return Answer::Result(json!({"version": payload, "gmtime": now_ns}));
         }
 

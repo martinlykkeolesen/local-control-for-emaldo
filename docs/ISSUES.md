@@ -1,63 +1,20 @@
 # Open issues
 
-Only problems that are **not yet resolved** are listed here. Fixed items are
-not kept in this file: their mechanics are folded into the current-state docs
-(`REGISTERS.md`, `PANEL_UC8276.md`, `DRIVER_OPERATION.md`) and the change
-history lives in `CHANGES.md`.
+Only problems that are **not yet resolved** are listed here. Resolved items are
+deleted: their mechanics go into the current-state docs (`EV_PROTOCOL.md`,
+`REGISTERS.md`, `FINDINGS.md`, `DRIVER_OPERATION.md`) and the change history into
+`CHANGES.md`.
 
-## 1. Vehicle / EV-gun channel has no live data source
-- The panel's Vehicle value and the `vehicle_w` telemetry field stay 0.
-- This unit has a built-in EV charger, but it has never been used while we
-  have been connected: the vendor's EV-charger port `/dev/ttyCH9344USB4`
-  answers nothing to Modbus FC03/FC04, and the vendor's own logs report
-  `ev gun is not connected`.
-- The vendor's evgun HAL talks a proprietary Hello/keepalive protocol driven
-  through the MCU link, and the MCU link is silent on this unit
-  (`REGISTERS.md` "Live result on the MCU link").
-- Current stance: 0 is the honest live value (no EV attached); `vehicle_w`
-  must not silently fake anything (see `app/src/telemetry.rs`).
-- Plan for when the charger is used (expected within weeks): hand the unit
-  back to the vendor stack (`DRIVER_OPERATION.md` "Switching back to the
-  vendor stack") and follow what happens live while it charges — which port
-  carries the gun traffic and which values appear — then add the correct
-  live source to our app based on that observation.
+_Last reviewed 2026-12-08._
 
-## 2. Unvalidated fields in the 0x0FA0 gauge block
+## 1. Unvalidated fields in the 0x0FA0 gauge block
 - `0x0FB2` (constant ≈ −1550, purpose unknown), `0x0FBE` (temperature-ish,
   scale unconfirmed), `0x0FA5..0x0FAD` (names unknown), and the SOC candidate
-  at byte 0x36 are still unvalidated. See the checklist in `REGISTERS.md`.
-  None of them feed live control; battery/grid truth is CAN + b-sensor.
+  at byte `0x36` are still unvalidated (`REGISTERS.md` checklist). None feed
+  live control; battery/grid truth is CAN + b-sensor. Low priority.
 
-## 3. Sidecar Bmtp layer dead (Din layer alive)
-- The sidecar MCU answers Din queries/IO writes via `mcu_driver.ko`
-  (see `DRIVER_OPERATION.md` "The MCU link (sidecar)"), but Bmtp is
-  silent on both `/dev/mcu1` and `/dev/ttymxc2` (0x1000 timeouts).
-  Likely a hung/crashed Bmtp task in the firmware region beyond the
-  shipped OTA artifact; `mcu_rst` (GPIO pulse) is inert on this unit,
-  so there is no remote recovery for it.
-- Impact: no inverter telemetry via the MCU path, no vendor-app
-  power tiles; `mcu_protocol` stays false. Mitigation already in place:
-  live read paths are CAN + b-sensor.
-
-## 4. Sidecar OTA artifact is a partial image (blocks blind firmware RE)
-- `sidecar-1.0.4.bin` (vendor CDN, md5-verified) covers only
-  `0x08000000..0x08008F38`; the vector table, the function-pointer
-  tables at `0x8A28`/`0x8EAC` and the `main()` entry point
-  (`0x0800F20C`) reference code up to `0x0800F525+` that is not
-  shipped. The Bmtp server, `con_pwr`/`iot_pwr` GPIO logic and the
-  command dispatch live in the missing ~25 KB.
-- The kernel `mcu_driver.ko` does contain a full ymodem sender +
-  `Din_updata_mode`, and the vendor `/root/bin/ota` CLI pushes sidecar
-  images over `/dev/ttymxc2` (UART3, the sidecar's second UART), so the
-  module→sidecar update channel exists. A custom firmware effort must
-  author a complete, self-contained flash image (the shipped artifact is
-  only a prefix) and has **no remote recovery**: `mcu_rst` is inert, so
-  a bricked sidecar needs physical access — and it controls `iot_pwr`,
-  the module's own rail. Combined with `con_power` not gating the bleed
-  (D5), custom firmware is currently unjustified.
-
-## Notes
-- Load is derived when no direct reading exists: `load = PV + grid(net) −
-  battery(+charge)` (`telemetry::derive_load`), recomputed on every CAN/grid
-  update so it never uses a stale battery value. Values outside
-  −2 kW..50 kW are rejected as stale-input artifacts.
+## 2. EV auto modes: not yet run through a full scheduled night
+- The PV-excess and cheapest-hours-to-deadline EV modes are unit-tested and
+  exercised briefly, but have not yet driven a car through a complete scheduled
+  overnight session. Not a defect — just awaiting the first multi-hour live run.
+  Charging itself (manual, all phases, fuse limiting) is confirmed working.

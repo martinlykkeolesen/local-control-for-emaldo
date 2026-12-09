@@ -130,6 +130,12 @@ pub struct HardwareConfig {
     pub mcu_baud: u32,
     #[serde(default = "default_mcu_timeout_ms")]
     pub mcu_timeout_ms: u64,
+    /// Send the sidecar control writes (`0xFF11`, `0x0008 EvGunControl`,
+    /// `0x0006 LInControl`) that the vendor app uses to keep peripherals —
+    /// notably the EV gun — enabled. Off by default; only meaningful where the
+    /// sidecar answers (it hangs soon after boot). See docs/EV_PROTOCOL.md.
+    #[serde(default)]
+    pub mcu_control: bool,
     /// Read-only SocketCAN listener for the DIN cabinet/BMS bus.
     #[serde(default)]
     pub can_listen: bool,
@@ -151,6 +157,63 @@ pub struct HardwareConfig {
     pub meter_slave: u8,
     #[serde(default = "default_meter_interval")]
     pub meter_interval_secs: u64,
+    #[serde(default)]
+    pub ev_enabled: bool,
+    #[serde(default = "default_ev_port")]
+    pub ev_port: String,
+    #[serde(default = "default_ev_baud")]
+    pub ev_baud: u32,
+    #[serde(default = "default_ev_timeout_ms")]
+    pub ev_timeout_ms: u64,
+    #[serde(default = "default_ev_interval")]
+    pub ev_poll_interval_secs: u64,
+    #[serde(default = "default_ev_voltage")]
+    pub ev_voltage_v: u32,
+    #[serde(default = "default_ev_phases")]
+    pub ev_phases: u32,
+    #[serde(default)]
+    pub ev_max_grid_import_w: u32,
+    /// Main-fuse current (A per phase). House load **plus** EV must never
+    /// exceed this: the EV current is continuously capped to the headroom so
+    /// the mains fuse does not trip. 0 disables the limiter. Sweden is often
+    /// 16 A; the charger itself tops out at 16 A.
+    #[serde(default)]
+    pub ev_grid_fuse_a: u32,
+    /// Safety margin (A per phase) kept below the main fuse. The EV is limited
+    /// to `fuse − reserve`, so a sudden house load that lands between grid
+    /// meter updates (and while the car is still ramping its current down)
+    /// stays under the fuse instead of briefly overshooting it. Default 2 A;
+    /// users with a known fuse type (e.g. a slow Swedish smältsäkring) may
+    /// lower it. 0 = no margin.
+    #[serde(default = "default_ev_fuse_reserve")]
+    pub ev_fuse_reserve_a: u32,
+    #[serde(default)]
+    pub ev_window: String,
+    #[serde(default = "default_ev_require_inverters")]
+    pub ev_require_inverters: bool,
+    /// How the EV charges when nothing is commanded by hand.
+    /// - `manual`: idle until a Start; holds the set current (fuse-capped).
+    /// - `pv_excess`: only charge from PV surplus (never import from grid for
+    ///   the car); current tracks surplus, capped by the fuse.
+    /// - `cheapest`: charge in the cheapest hours so `ev_target_kwh` is
+    ///   delivered by `ev_ready_by` (prices required).
+    #[serde(default = "default_ev_charge_mode")]
+    pub ev_charge_mode: String,
+    /// Start automatically once a car is plugged in and the mode allows,
+    /// versus waiting for the operator to press Start in the web UI.
+    #[serde(default = "default_true")]
+    pub ev_auto_start: bool,
+    /// `cheapest` mode: be ready (target delivered) by this local time,
+    /// `HH:MM`. Empty = no deadline (charge the cheapest hours greedily).
+    #[serde(default)]
+    pub ev_ready_by: String,
+    /// `cheapest` mode: kWh to deliver to the car by `ev_ready_by`.
+    #[serde(default)]
+    pub ev_target_kwh: f64,
+    /// Hard cap on the EV current (A), independent of the car and fuse. 0 =
+    /// no extra cap (charger/fuse limit applies).
+    #[serde(default)]
+    pub ev_max_current_a: u32,
     #[serde(default = "default_fb")]
     pub framebuffer: String,
     #[serde(default = "default_true")]
@@ -278,12 +341,38 @@ pub struct PolicyConfig {
     /// also covers the bleed, which no discharge clamp can stop.
     #[serde(default = "default_absolute_min")]
     pub absolute_min_percent: f64,
+
+    /// Emergency recharge: when the SoC sits *below* `absolute_min_percent`
+    /// (e.g. after a long outage, a recalibrated BMS, or a cold spell that ate
+    /// the reserve), charge back up to it at any price, capped by
+    /// `charge_limit_w`. This is a last-resort safety floor, not a planning
+    /// behaviour: the normal defend logic only *stops* discharge. Off by
+    /// default (0 = disabled) so a deliberate deep-discharge evening is not
+    /// turned into an expensive import.
+    #[serde(default)]
+    pub emergency_charge_enabled: bool,
+    /// Headroom above `absolute_min_percent` to recharge to, in percent
+    /// (default 1 %), so the cycle does not sit exactly on the line.
+    #[serde(default = "default_emergency_charge_margin")]
+    pub emergency_charge_margin_percent: f64,
     /// Charge power limit in watts (0 = vendor default / no policy limit).
     #[serde(default)]
     pub charge_limit_w: i32,
     /// Discharge power limit in watts (0 = no policy limit).
     #[serde(default)]
     pub discharge_limit_w: i32,
+    /// Main-fuse current (A per phase) used by the EV transient assist: when the
+    /// car is charging and grid import would exceed `fuse_limit_a −
+    /// fuse_margin_a`, the battery briefly discharges the shortfall so the house
+    /// stays under the fuse while the EV current ramps down. 0 = no assist.
+    #[serde(default)]
+    pub fuse_limit_a: f64,
+    /// Safety margin (A per phase) kept below `fuse_limit_a` for the assist.
+    #[serde(default = "default_fuse_margin")]
+    pub fuse_margin_a: f64,
+    /// Enable the EV transient battery assist (see `fuse_limit_a`).
+    #[serde(default)]
+    pub ev_fuse_assist: bool,
     /// Anti-reflux: cap battery discharge when grid export would exceed
     /// this many watts (0 = disabled). Basic implementation — not a
     /// substitute for a certified anti-reflux device.
@@ -324,6 +413,105 @@ pub struct PolicyConfig {
     /// the entire housekeeping bleed (live-verified: packs read 0.00 A).
     #[serde(default)]
     pub sleep: SleepConfig,
+    /// Battery-protection derating: measured pack temperature, lowest cell
+    /// voltage and SOC reduce the charge/discharge power that actually
+    /// reaches the inverter, and hard blocks stop the unsafe direction
+    /// entirely before anything is written.
+    #[serde(default)]
+    pub derate: DerateConfig,
+}
+
+/// Battery-protection derating. A 0..1 level per direction is derived from
+/// the pack's temperature, lowest cell voltage and SOC; the setpoint is
+/// clamped to it and the unsafe direction is blocked outright. The factory
+/// defaults are conservative (they stop charging below 0 °C and above
+/// 55 °C, which the LFP packs forbid anyway).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DerateConfig {
+    /// Master switch. Off = no clamping (not recommended with control on).
+    pub enabled: bool,
+    /// Below this pack temperature (lowest of the six per-pack channels)
+    /// charging is blocked.
+    pub charge_temp_min_c: f64,
+    /// ≥ this temperature charging is blocked.
+    pub charge_temp_max_c: f64,
+    /// Below this temperature discharge is blocked; above it discharge is
+    /// blocked too. Discharging a frozen pack is the most damaging case.
+    pub discharge_temp_min_c: f64,
+    pub discharge_temp_max_c: f64,
+    /// Start derating charge at this pack temperature (full power to
+    /// `charge_temp_min_c`, 0 at it).
+    pub charge_derate_temp_low_c: f64,
+    /// Start derating charge above this temperature (full power up to it,
+    /// 0 at `charge_temp_max_c`).
+    pub charge_derate_temp_high_c: f64,
+    /// Start derating discharge above this temperature (0 at
+    /// `discharge_temp_max_c`).
+    pub discharge_derate_temp_high_c: f64,
+    /// Charge at full power to this SOC, linearly to 0 at `soc_full_percent`
+    /// (charge taper — protects the pack near the top).
+    pub soc_taper_start_percent: f64,
+    pub soc_full_percent: f64,
+    /// Charge derating at the highest SOC. Below this the top-up is fully
+    /// blocked; the taper above it is a power limit only.
+    pub soc_hard_stop_percent: f64,
+    /// Discharge at full power to this SOC, linearly to 0 at
+    /// `soc_empty_percent`. This is the *protection* taper — it may defend
+    /// below `absolute_min_percent`, policy floors remain the user choice.
+    pub soc_taper_discharge_start_percent: f64,
+    pub soc_empty_percent: f64,
+    /// Discharge derating from the lowest cell voltage: full power above
+    /// `cell_derate_high_mv`, linearly to 0 at `cell_empty_mv`.
+    pub cell_derate_high_mv: u16,
+    pub cell_empty_mv: u16,
+    /// Hard ceiling on the whole-bank charge power (W, 0 = no ceiling beyond
+    /// the per-inverter register range). Bounds a planner/command bug below
+    /// the rated power of the model.
+    pub max_charge_w: i32,
+    /// Hard ceiling on the whole-bank discharge power (W, 0 = none).
+    pub max_discharge_w: i32,
+    /// Proactive current limiting: while `|battery current|` stays above
+    /// `current_limit_trip_a`, ask the packs to cap their own current at
+    /// ~20 A (BAK `7E D3 01 07`), released at `current_limit_release_a`
+    /// with a fixed hold-off (hysteresis). Protective, pack-local; the
+    /// packs refuse it when they cannot comply.
+    pub proactive_current_limit: bool,
+    pub current_limit_trip_a: f64,
+    pub current_limit_release_a: f64,
+    /// Hold the limiter on this many seconds after the current falls
+    /// below the release threshold before asking for it off.
+    pub current_limit_holdoff_s: u64,
+}
+
+impl Default for DerateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            charge_temp_min_c: 0.0,
+            charge_temp_max_c: 55.0,
+            discharge_temp_min_c: -20.0,
+            discharge_temp_max_c: 60.0,
+            charge_derate_temp_low_c: 5.0,
+            charge_derate_temp_high_c: 45.0,
+            discharge_derate_temp_high_c: 50.0,
+            soc_taper_start_percent: 95.0,
+            soc_full_percent: 100.0,
+            // The raw per-pack BMS SOC stalls at ~99%; treat 99.5 as "full".
+            soc_hard_stop_percent: 99.5,
+            soc_taper_discharge_start_percent: 10.0,
+            soc_empty_percent: 3.0,
+            cell_derate_high_mv: 3300,
+            cell_empty_mv: 2900,
+            // Three inverters at 3.6 kW each: the whole-bank ceiling.
+            max_charge_w: 10800,
+            max_discharge_w: 10800,
+            proactive_current_limit: true,
+            current_limit_trip_a: 45.0,
+            current_limit_release_a: 25.0,
+            current_limit_holdoff_s: 60,
+        }
+    }
 }
 
 /// Sleep-mode settings. The switches auto-revert ~15-20 s after a single
@@ -512,8 +700,9 @@ pub struct ControlConfig {
     /// the serde default stays false for the bridge's own `Default`).
     #[serde(default)]
     pub writes_enabled: bool,
-    /// Register units per watt for power setpoints (vendor register
-    /// scaling is unconfirmed; the bench model uses 10 W/unit).
+    /// DEPRECATED and ignored: `0x0FD8` holds plain signed watts (live
+    /// verified), so a setpoint is never divided. Kept only so configs that
+    /// still carry the field (from the old 10 W/unit bench model) parse.
     #[serde(default = "default_power_scale")]
     pub power_scale: i32,
     /// Minimum interval between writes to the same register.
@@ -526,6 +715,12 @@ pub struct ControlConfig {
     /// active, revert to safe setpoints (writes enabled) / alarm (dry-run).
     #[serde(default = "default_watchdog")]
     pub watchdog_secs: u64,
+    /// Setpoint dead-man: if no policy/API setpoint decision arrives for this
+    /// long while a non-zero setpoint is latched, zero `0x0FD8`. Covers a
+    /// process that stays up but stops deciding (the telemetry watchdog only
+    /// fires on stale *input*; this catches a wedged decision loop). 0 = off.
+    #[serde(default = "default_deadman")]
+    pub deadman_secs: u64,
     /// Do not send an FC16 when the register already holds the wanted
     /// value (verified by read-back instead). Real inverters may not
     /// acknowledge a no-op write.
@@ -564,6 +759,10 @@ fn default_reserve() -> f64 {
 // housekeeping bleed at this bank's ~15 kWh), so the defence has room to act
 // and the reserve above it can still be planned with — the old 20% default
 // equalled the reserve, which left the Cost optimizer no room at all.
+fn default_emergency_charge_margin() -> f64 {
+    1.0
+}
+
 fn default_absolute_min() -> f64 {
     10.0
 }
@@ -577,7 +776,7 @@ fn default_override_default() -> u8 {
     0x80
 }
 fn default_power_scale() -> i32 {
-    10
+    1
 }
 fn default_min_write_ms() -> u64 {
     5000
@@ -588,16 +787,24 @@ fn default_max_writes() -> u32 {
 fn default_watchdog() -> u64 {
     60
 }
+fn default_deadman() -> u64 {
+    120
+}
 
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
+            emergency_charge_enabled: false,
+            emergency_charge_margin_percent: 1.0,
             enabled: true,
             mode: default_mode(),
             reserve_percent: default_reserve(),
             absolute_min_percent: default_absolute_min(),
             charge_limit_w: 0,
             discharge_limit_w: 0,
+            fuse_limit_a: 0.0,
+            fuse_margin_a: default_fuse_margin(),
+            ev_fuse_assist: false,
             grid_limit_w: 0,
             override_slots: Vec::new(),
             override_repeat: false,
@@ -607,6 +814,7 @@ impl Default for PolicyConfig {
             override_default: default_override_default(),
             optimizer: OptimizerConfig::default(),
             sleep: SleepConfig::default(),
+            derate: DerateConfig::default(),
         }
     }
 }
@@ -620,6 +828,7 @@ impl Default for ControlConfig {
             min_write_interval_ms: default_min_write_ms(),
             max_writes_per_minute: default_max_writes(),
             watchdog_secs: default_watchdog(),
+            deadman_secs: default_deadman(),
             skip_noop_writes: true,
             inverter_timeout_ms: default_inverter_timeout_ms(),
             keepalive_secs: default_keepalive_secs(),
@@ -814,7 +1023,7 @@ fn default_unique_prefix() -> String {
     "emaldo-local".into()
 }
 /// Present `/dev/ttyCH9344USB*` nodes, numerically ordered.
-fn ch9344_ports() -> Vec<String> {
+pub fn ch9344_ports() -> Vec<String> {
     let mut out: Vec<(u32, String)> = Vec::new();
     if let Ok(dir) = std::fs::read_dir("/dev") {
         for e in dir.flatten() {
@@ -872,8 +1081,38 @@ fn default_meter_baud() -> u32 {
 fn default_meter_slave() -> u8 {
     1
 }
+fn default_fuse_margin() -> f64 {
+    1.0
+}
 fn default_meter_interval() -> u64 {
-    15
+    2
+}
+fn default_ev_port() -> String {
+    "/dev/ttyCH9344USB4".into()
+}
+fn default_ev_baud() -> u32 {
+    9600
+}
+fn default_ev_timeout_ms() -> u64 {
+    400
+}
+fn default_ev_interval() -> u64 {
+    6
+}
+fn default_ev_voltage() -> u32 {
+    230
+}
+fn default_ev_phases() -> u32 {
+    1
+}
+fn default_ev_fuse_reserve() -> u32 {
+    2
+}
+fn default_ev_charge_mode() -> String {
+    "manual".to_string()
+}
+fn default_ev_require_inverters() -> bool {
+    true
 }
 fn default_fb() -> String {
     "/dev/fb0".into()
@@ -1035,6 +1274,7 @@ impl Default for HardwareConfig {
             mcu_port: default_mcu_port(),
             mcu_baud: default_mcu_baud(),
             mcu_timeout_ms: default_mcu_timeout_ms(),
+            mcu_control: false,
             can_listen: false,
             can_poll: false,
             can_iface: default_can_iface(),
@@ -1043,6 +1283,23 @@ impl Default for HardwareConfig {
             meter_baud: default_meter_baud(),
             meter_slave: default_meter_slave(),
             meter_interval_secs: default_meter_interval(),
+            ev_enabled: false,
+            ev_port: default_ev_port(),
+            ev_baud: default_ev_baud(),
+            ev_timeout_ms: default_ev_timeout_ms(),
+            ev_poll_interval_secs: default_ev_interval(),
+            ev_voltage_v: default_ev_voltage(),
+            ev_phases: default_ev_phases(),
+            ev_max_grid_import_w: 0,
+            ev_grid_fuse_a: 0,
+            ev_fuse_reserve_a: default_ev_fuse_reserve(),
+            ev_window: String::new(),
+            ev_require_inverters: default_ev_require_inverters(),
+            ev_charge_mode: default_ev_charge_mode(),
+            ev_auto_start: true,
+            ev_ready_by: String::new(),
+            ev_target_kwh: 0.0,
+            ev_max_current_a: 0,
             framebuffer: default_fb(),
             display_enabled: true,
             // The driver owns the panel; the bridge sets this false.
@@ -1678,6 +1935,25 @@ mod shared_doc_tests {
         // register path to the vendor app.
         assert!(ControlConfig::default().writes_enabled);
         assert!(!crate::bridge::config::Config::default().control.writes_enabled);
+    }
+
+    #[test]
+    fn derate_and_deadman_defaults_and_parse() {
+        let d = DerateConfig::default();
+        assert!(d.enabled && d.proactive_current_limit);
+        assert_eq!(d.soc_hard_stop_percent, 99.5);
+        assert_eq!(d.max_charge_w, 10800);
+        // A partial section keeps the rest of the defaults.
+        let p: PolicyConfig = serde_json::from_value(
+            serde_json::json!({"derate": {"enabled": false, "max_charge_w": 5000}}),
+        )
+        .unwrap();
+        assert!(!p.derate.enabled);
+        assert_eq!(p.derate.max_charge_w, 5000);
+        assert_eq!(p.derate.max_discharge_w, 10800);
+        let c: ControlConfig = serde_json::from_value(serde_json::json!({"deadman_secs": 30})).unwrap();
+        assert_eq!(c.deadman_secs, 30);
+        assert_eq!(ControlConfig::default().deadman_secs, 120);
     }
 
     #[test]

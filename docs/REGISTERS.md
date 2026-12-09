@@ -13,7 +13,8 @@ MCU. The vendor app holds these ports on the live unit:
   `ttyCH9344USB2`, 9600 8N1, Modbus RTU **slave 1** on each (one UART per
   inverter). Confirmed live: the vendor app holds those ports.
 - **b-sensor / grid meter** — `/dev/ttyCH9344USB1`, 9600, slave 1.
-- **EV gun** — `/dev/ttyCH9344USB4`.
+- **EV gun** — `/dev/ttyCH9344USB4`. It answers its own compact frames with
+  the checksum's bytes reversed, not standard Modbus RTU (`EV_PROTOCOL.md`).
 - **Batteries** — the three packs sit behind the **CAN cabinet bus**
   (`can0`, 500 kbit), bridged by `/root/bin/cabinet` into the FIFOs
   `/run/cabinet/1/{1,2,3}/{in,out}`. Wire format: BAK TLV in DIN type-7
@@ -119,7 +120,9 @@ Writes go through `writeRegister` (single, big-endian value) /
 **Live-verified:** FC03 `0x0FD8 x6` answers on all three
 inverters; the live block read `[0, 3600, 560, 3600, 0, 0]` (max_power,
 mppt_max, charge_V=56.0 V, ?, ?, bat_max=0) confirms the power registers
-are **plain watts** — `control.power_scale` must be 1, not 10. The wider
+are **plain watts**, so the setpoint is written unscaled — `control.power_scale`
+is deprecated and ignored (it used to divide the setpoint by 10, which made a
+"Max charge 10000 W" command charge at 1000 W, issue #20). The wider
 span `0x0FD3 x14` does NOT read (0x0FD3 is the write-only AC toggle), so
 the driver's pre-write snapshot covers `0x0FD8 x6` only and skips
 unverifiable registers rather than restoring fabricated zeros. An FC16
@@ -156,6 +159,14 @@ same setpoint with `0x0FDD=−3000` **exported 2.66 kW** on the written phase
 the *written* port's DC side — gauge registers on the other two ports barely
 move (only bank voltage rises), so register experiments must sample the same
 port they write.
+
+**Protection derating on top of the setpoint:** the driver does not write
+a raw planner value to `0x0FD8`/`0x0FDD`. Temperature, lowest cell voltage
+and SOC clamp the magnitude first (and block the unsafe direction), and a
+rated-power ceiling bounds it — `app/src/derate.rs`, applied in
+`policy.rs` and `Controller::request_system_derated`. `0x0FDD` still
+mirrors the (already derated) setpoint on every write; the derating is a
+software limit in front of the register, not a second register.
 
 **Export / selling (live-verified):** there is **no anti-reflux
 lock** on this unit. The vendor binary has no HiSolar anti-reflux register

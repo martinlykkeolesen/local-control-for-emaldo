@@ -56,7 +56,16 @@ fn send_paged(sock: &CanSocket, typ: u8, src: u8, dst: u8, data: &[u8]) -> Resul
         let end = (off + 8).min(data.len());
         let chunk = &data[off..end];
         let complete = page == 1;
-        sock.send(din_id(typ, complete, if complete { p } else { page as u8 }, src, dst), chunk)?;
+        sock.send(
+            din_id(
+                typ,
+                complete,
+                if complete { p } else { page as u8 },
+                src,
+                dst,
+            ),
+            chunk,
+        )?;
         off = end;
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -104,6 +113,71 @@ fn charge_mos_on_frame() -> Vec<u8> {
     bak_control_frame(0x7E, 0xD3, &[0x05])
 }
 
+/// `7E D3 01 07`: switch the pack to proactive current-limiting mode (caps
+/// its own current at ~20 A). The packs refuse it when they cannot comply.
+fn current_limit_on_frame() -> Vec<u8> {
+    bak_control_frame(0x7E, 0xD3, &[0x07])
+}
+
+/// `7E D3 03 02 02 04`: release the current limiter (len 3 = type+len+sub).
+fn current_limit_off_frame() -> Vec<u8> {
+    bak_control_frame(0x7E, 0xD3, &[0x02, 0x02, 0x04])
+}
+
+/// Proactive current-limiting watchdog. The packs expose a pack-local cap
+/// (`7E D3 01 07` on, `7E D3 02 04` off); the driver toggles it from the
+/// measured bank current with hysteresis, rate-limited, and only when writes
+/// are armed. Returns the new "on" state for the next call.
+struct CurrentLimit {
+    on: bool,
+    last_toggle: Instant,
+    last_off: Instant,
+    fires: u64,
+}
+
+impl CurrentLimit {
+    fn new() -> Self {
+        CurrentLimit { on: false, last_toggle: Instant::now(), last_off: Instant::now(), fires: 0 }
+    }
+
+    fn drive(&mut self, sock: &CanSocket, packs: &[(u8, u8)], amps: f64, d: &crate::config::DerateConfig, writes: bool) -> bool {
+        let want = if self.on {
+            // Release once the current has fallen below the release level for
+            // the hold-off (or immediately on a big drop).
+            amps < d.current_limit_release_a
+                && self.last_off.elapsed() >= Duration::from_secs(d.current_limit_holdoff_s)
+        } else {
+            amps > d.current_limit_trip_a
+        };
+        if want != self.on && self.last_toggle.elapsed() >= Duration::from_secs(5) {
+            if want && !writes {
+                // Dry-run: note the intent once, do not send.
+                self.last_toggle = Instant::now();
+                return self.on;
+            }
+            let frame = if want { current_limit_on_frame() } else { current_limit_off_frame() };
+            let mut sent = 0;
+            for (cab, seat) in packs {
+                let addr = (cab << 4) | (seat & 0x0F);
+                if send_paged(sock, TYPE_TUNNEL, 0x00, addr, &frame).is_ok() {
+                    sent += 1;
+                }
+            }
+            if sent > 0 {
+                self.on = want;
+                self.last_toggle = Instant::now();
+                if !want {
+                    self.last_off = Instant::now();
+                }
+                self.fires += 1;
+            }
+        } else if !want {
+            self.last_off = Instant::now();
+        }
+        self.on
+    }
+}
+
 /// Pull the BAK record stream out of a type-7 tunnel reply (bytes may carry
 /// a leading length/echo; we scan for the first `01 <n>` block start). We
 /// reuse `can::parse_bak_tlv` on the whole payload after skipping a 4-byte
@@ -125,7 +199,10 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
             } else {
                 (
                     bak.temps_c.iter().cloned().fold(f64::INFINITY, f64::min),
-                    bak.temps_c.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+                    bak.temps_c
+                        .iter()
+                        .cloned()
+                        .fold(f64::NEG_INFINITY, f64::max),
                 )
             };
             return Some(CanBattery {
@@ -145,6 +222,7 @@ fn decode_tunnel(data: &[u8]) -> Option<CanBattery> {
                 temp_max_c: tmax,
                 charge_mos_open: bak.charge_mos_open(),
                 charging: bak.charging(),
+                current_limiting: bak.current_limiting().unwrap_or(false),
                 last_seen: crate::telemetry::now_unix(),
             });
         }
@@ -256,7 +334,10 @@ pub fn probe(iface: &str, seconds: u64) -> Result<Vec<CanBattery>, String> {
     while Instant::now() < deadline {
         let got = poll_once(&sock, &packs, Duration::from_millis(1200));
         for b in got {
-            if let Some(old) = best.iter_mut().find(|x| x.cabinet == b.cabinet && x.position == b.position) {
+            if let Some(old) = best
+                .iter_mut()
+                .find(|x| x.cabinet == b.cabinet && x.position == b.position)
+            {
                 *old = b;
             } else {
                 best.push(b);
@@ -276,7 +357,11 @@ pub fn start(iface: String, telem: Arc<TelemStore>, cfg: Arc<crate::config::Stor
             match run_loop(&iface, &telem, &cfg) {
                 Ok(()) => {}
                 Err(e) => {
-                    telem.add_event("warn", "can", format!("active poll {iface}: {e} (retry 5s)"));
+                    telem.add_event(
+                        "warn",
+                        "can",
+                        format!("active poll {iface}: {e} (retry 5s)"),
+                    );
                     std::thread::sleep(Duration::from_secs(5));
                 }
             }
@@ -300,9 +385,12 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
     let mut last_disc = Instant::now();
     // Charge-MOS re-assert bookkeeping: last time we sent D3 05 per pack,
     // and which packs we already alarmed about (log on state change only).
-    let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> = std::collections::HashMap::new();
+    let mut mos_asserted: std::collections::HashMap<(u8, u8), Instant> =
+        std::collections::HashMap::new();
     let mut mos_alarmed: std::collections::HashSet<(u8, u8)> = std::collections::HashSet::new();
     let mut spread_alarmed = false;
+    let mut climit = CurrentLimit::new();
+    let mut climit_prev = false;
     loop {
         if last_disc.elapsed() > Duration::from_secs(60) {
             let p = discover(&sock, Duration::from_secs(2));
@@ -326,18 +414,35 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                             "pack {}-{}: charge MOS open — battery will not charge (BAK state block 6)",
                             b.cabinet, b.position));
                     }
-                    let due = mos_asserted.get(&id).map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true);
+                    let due = mos_asserted
+                        .get(&id)
+                        .map(|t| t.elapsed() > Duration::from_secs(60))
+                        .unwrap_or(true);
                     if due && cfg.get().control.writes_enabled {
-                        let _ = send_paged(&sock, TYPE_TUNNEL, 0x00, (b.cabinet << 4) | (b.position & 0x0F), &charge_mos_on_frame());
+                        let _ = send_paged(
+                            &sock,
+                            TYPE_TUNNEL,
+                            0x00,
+                            (b.cabinet << 4) | (b.position & 0x0F),
+                            &charge_mos_on_frame(),
+                        );
                         mos_asserted.insert(id, Instant::now());
-                        telem.add_event("warn", "can", format!(
-                            "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
-                            b.cabinet, b.position));
+                        telem.add_event(
+                            "warn",
+                            "can",
+                            format!(
+                                "pack {}-{}: re-asserted charge MOS closed (7E D3 01 05)",
+                                b.cabinet, b.position
+                            ),
+                        );
                     }
                 } else {
                     if mos_alarmed.remove(&id) {
-                        telem.add_event("info", "can", format!(
-                            "pack {}-{}: charge MOS closed again", b.cabinet, b.position));
+                        telem.add_event(
+                            "info",
+                            "can",
+                            format!("pack {}-{}: charge MOS closed again", b.cabinet, b.position),
+                        );
                     }
                     mos_asserted.remove(&id);
                 }
@@ -346,8 +451,11 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
             let mut spread: Option<(u16, u16)> = None;
             telem.update(|s| {
                 for b in &list {
-                    if let Some(old) =
-                        s.can.batteries.iter_mut().find(|x| x.cabinet == b.cabinet && x.position == b.position)
+                    if let Some(old) = s
+                        .can
+                        .batteries
+                        .iter_mut()
+                        .find(|x| x.cabinet == b.cabinet && x.position == b.position)
                     {
                         *old = b.clone();
                     } else {
@@ -373,6 +481,32 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                 }
                 crate::can::apply_bank(&mut s.battery, &fresh);
             });
+            // Proactive current limiting: toggle the packs' own cap from the
+            // measured bank current with hysteresis (protective, rate-limited,
+            // writes armed only).
+            {
+                let cfg0 = cfg.get();
+                let d = &cfg0.policy.derate;
+                let st = telem.current();
+                let on = if d.enabled && d.proactive_current_limit {
+                    climit.drive(&sock, &packs, st.battery.current_a.abs(), d, cfg0.control.writes_enabled)
+                } else {
+                    false
+                };
+                if on != climit_prev {
+                    telem.add_event(
+                        if on { "warn" } else { "info" },
+                        "battery",
+                        if on {
+                            format!("proactive current limiting ON ({:.0} A > {:.0} A)", st.battery.current_a.abs(), d.current_limit_trip_a)
+                        } else {
+                            "proactive current limiting OFF".to_string()
+                        },
+                    );
+                    climit_prev = on;
+                }
+                telem.update(|s| s.battery.current_limiting = on);
+            }
             // Spread watch: log on state change only.
             if let Some((min, max)) = spread {
                 if max - min >= SOC_SPREAD_WARN {
@@ -384,7 +518,11 @@ fn run_loop(iface: &str, telem: &TelemStore, cfg: &crate::config::Store) -> Resu
                     }
                 } else if spread_alarmed {
                     spread_alarmed = false;
-                    telem.add_event("info", "can", format!("pack SoC spread back to {min}-{max}%"));
+                    telem.add_event(
+                        "info",
+                        "can",
+                        format!("pack SoC spread back to {min}-{max}%"),
+                    );
                 }
             }
         }
@@ -423,6 +561,28 @@ mod tests {
     }
 
     #[test]
+    fn current_limit_frames_match_the_vendor_bytes() {
+        // Activate `7E D3 01 07`, release `7E D3 02 04`; the last two bytes
+        // are CHK (xor ^ sum8 of the body) and CR.
+        let on = current_limit_on_frame();
+        assert_eq!(&on[..5], &[0x7e, 0x00, 0xd3, 0x01, 0x07]);
+        assert_eq!(on.last(), Some(&0x0d));
+        let off = current_limit_off_frame();
+        assert_eq!(&off[..5], &[0x7e, 0x00, 0xd3, 0x03, 0x02]);
+        assert_eq!(off.last(), Some(&0x0d));
+        // Body covered by CHK is bytes [0..len-2]; check the xor^sum.
+        for f in [&on, &off] {
+            let mut x = 0u8;
+            let mut s = 0u8;
+            for c in &f[..f.len() - 2] {
+                x ^= c;
+                s = s.wrapping_add(*c);
+            }
+            assert_eq!(f[f.len() - 2], x ^ s, "checksum for {f:02x?}");
+        }
+    }
+
+    #[test]
     fn din_id_roundtrips_through_parse() {
         let id = din_id(TYPE_TUNNEL, true, 2, 0x12, 0x00);
         let f = crate::can::parse_din(id, &[0; 8]).unwrap();
@@ -440,7 +600,11 @@ mod tests {
             let msb_first = mask & 0xF0 != 0;
             let mut seats = Vec::new();
             for bit in 0..8u8 {
-                let set = if msb_first { mask & (0x80 >> bit) != 0 } else { mask & (1 << bit) != 0 };
+                let set = if msb_first {
+                    mask & (0x80 >> bit) != 0
+                } else {
+                    mask & (1 << bit) != 0
+                };
                 if set {
                     seats.push(bit + 1);
                 }

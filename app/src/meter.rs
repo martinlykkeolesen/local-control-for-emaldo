@@ -85,7 +85,9 @@ pub fn read_once(port: &str, baud: u32, slave: u8, timeout_ms: u64) -> Option<Me
     )
     .ok()?;
     let words: Vec<u16> = regs
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_be_bytes([c[0], c[1]]))
         .collect();
     let mut r = decode_block(crate::telemetry::now_unix(), &words)?;
@@ -172,6 +174,10 @@ pub fn start(
         .spawn(move || {
             let mut counters = Counters::load(&dir);
             let mut misses = 0u32;
+            // Rolling window for net_w_avg (median-of-3 + 3-sample mean) with a
+            // fast reset on large real steps (Joel Agrell's fork approach).
+            let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+            let mut smooth = 0.0f64;
             loop {
                 match read_once(&port, baud, slave, 400) {
                     Some(r) => {
@@ -181,7 +187,9 @@ pub fn start(
                         misses = 0;
                         counters.integrate(&r, tz_offset);
                         counters.store(&dir);
-                        publish(&telem, &counters, &r);
+                        let net = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+                        smooth = smooth_net(&mut recent, net, smooth);
+                        publish(&telem, &counters, &r, smooth);
                     }
                     None => {
                         misses += 1;
@@ -194,13 +202,33 @@ pub fn start(
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_secs(interval_secs.max(5)));
+                std::thread::sleep(Duration::from_secs(interval_secs.max(2)));
             }
         })
         .expect("spawn meter sampler");
 }
 
-fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
+/// Rolling net smoothing: keep the last 3 raw samples, take their median (to
+/// drop a single spike/dropout) then blend with the newest sample. A large
+/// real step (>300 W away from the current smoothed value) resets the window
+/// so we react immediately to genuine load changes while ignoring one-off
+/// glitches. (Ported from Joel Agrell's fork.)
+fn smooth_net(recent: &mut std::collections::VecDeque<f64>, net: f64, prev_avg: f64) -> f64 {
+    const STEP_RESET_W: f64 = 300.0;
+    if (net - prev_avg).abs() > STEP_RESET_W {
+        recent.clear();
+    }
+    recent.push_back(net);
+    while recent.len() > 3 {
+        recent.pop_front();
+    }
+    let mut v: Vec<f64> = recent.iter().copied().collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = v[v.len() / 2];
+    (median + net) / 2.0
+}
+
+fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading, net_w_avg: f64) {
     telem.update(|st| {
         st.meter = crate::telemetry::MeterState {
             available: true,
@@ -209,7 +237,12 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
             current_a: r.current_a,
             import_w: r.import_w as f64,
             export_w: r.export_w as f64,
-            net_w: if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 },
+            net_w: if r.total_reg_w != 0 {
+                r.total_reg_w as f64
+            } else {
+                r.total_w as f64
+            },
+            net_w_avg,
             freq_hz: r.freq_hz,
             day: c.day.clone(),
             import_kwh: c.import_wh / 1000.0,
@@ -222,12 +255,15 @@ fn publish(telem: &crate::telemetry::Store, c: &Counters, r: &MeterReading) {
         // hours-old grid/load data (live 2026-11-30: grid pinned at 545 W
         // through an 8 kW charge). Source-aware instead: the MCU path
         // wins only while it is actually delivering.
-        let mcu_fresh = st.grid.source == "mcu"
-            && r.at.saturating_sub(st.grid.updated_at) < 60;
+        let mcu_fresh = st.grid.source == "mcu" && r.at.saturating_sub(st.grid.updated_at) < 60;
         if !mcu_fresh {
             st.grid.import_w = r.import_w as f64;
             st.grid.export_w = r.export_w as f64;
-            st.grid.net_w = if r.total_reg_w != 0 { r.total_reg_w as f64 } else { r.total_w as f64 };
+            st.grid.net_w = if r.total_reg_w != 0 {
+                r.total_reg_w as f64
+            } else {
+                r.total_w as f64
+            };
             st.grid.source = "meter".into();
             st.grid.updated_at = r.at;
         }
@@ -242,7 +278,9 @@ mod tests {
     #[test]
     fn decode_live_block() {
         // regs from the live 0x61 read
-        let regs = [2327u16, 2332, 2325, 255, 238, 308, 65501, 65493, 586, 507, 65048, 65180];
+        let regs = [
+            2327u16, 2332, 2325, 255, 238, 308, 65501, 65493, 586, 507, 65048, 65180,
+        ];
         let r = decode_block(1000, &regs).unwrap();
         assert!((r.voltage_v[0] - 232.7).abs() < 0.01);
         assert!((r.current_a[2] - 3.08).abs() < 0.01);

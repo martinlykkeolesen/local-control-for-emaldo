@@ -67,6 +67,25 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("policy/charge_limit_w", policy.charge_limit_w.into());
     p("policy/discharge_limit_w", policy.discharge_limit_w.into());
     p("policy/grid_limit_w", policy.grid_limit_w.into());
+    p(
+        "ev/state",
+        serde_json::to_value(&st.ev).unwrap_or(serde_json::json!({})),
+    );
+    p(
+        "ev/switch_state",
+        if st.ev.session == "charging" || st.ev.session == "starting" {
+            "charging".into()
+        } else {
+            "idle".into()
+        },
+    );
+    p("ev/charging_w", st.ev.charging_w.into());
+    p("ev/fuse_headroom_a", st.ev.fuse_headroom_a.into());
+    p("ev/target_current_a", st.ev.target_current_a.into());
+    p(
+        "ev/auto_mode",
+        serde_json::Value::String(if st.ev.auto { "auto".into() } else { "manual".into() }),
+    );
     p("policy/override_default", policy.override_default.into());
     p(
         "policy/override",
@@ -94,6 +113,21 @@ pub fn publish_state(c: &Client, base: &str, st: &State, policy: &crate::config:
     p("battery/soh_percent", st.battery.soh_percent.into());
     p("battery/remaining_wh", st.battery.remaining_wh.into());
     p("battery/charge_blocked", st.battery.charge_blocked.into());
+    p("battery/temp_min_c", st.battery.temp_min_c.into());
+    p("battery/temp_max_c", st.battery.temp_max_c.into());
+    p("battery/cell_min_mv", st.battery.cell_min_mv.into());
+    p("battery/cell_max_mv", st.battery.cell_max_mv.into());
+    // Battery-protection derating (derate.rs): why power is capped.
+    p("derate/enabled", st.derate.enabled.into());
+    p("derate/level_percent", st.derate.level.into());
+    p("derate/charge_percent", st.derate.charge_percent.into());
+    p("derate/discharge_percent", st.derate.discharge_percent.into());
+    p("derate/charge_blocked", st.derate.charge_blocked.into());
+    p("derate/discharge_blocked", st.derate.discharge_blocked.into());
+    p("derate/requested_w", st.derate.requested_w.into());
+    p("derate/applied_w", st.derate.applied_w.into());
+    p("derate/limit", st.derate.limit.clone().into());
+    p("battery/current_limiting", st.battery.current_limiting.into());
     p("pv/power_w", st.pv.power_w.into());
     p("load/net_w", st.load.net_w.into());
     if st.prices.enabled || !st.prices.today.is_empty() {
@@ -297,6 +331,31 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/policy/grid_limit_w"),
         "unit_of_meas": "W", "min": 0, "max": 20000, "step": 100,
         "mode": "box", "entity_category": "config"}));
+    if st.ev.available {
+        add("sensor", "ev", "EV charger", serde_json::json!({
+            "stat_t": format!("{base}/ev/session"),
+            "json_attributes_topic": format!("{base}/ev/state"),
+        }));
+        add("sensor", "ev_power", "EV charging power", serde_json::json!({
+            "stat_t": format!("{base}/ev/charging_w"),
+            "unit_of_meas": "W", "dev_cla": "power", "state_class": "measurement"}));
+        add("switch", "ev_charging", "EV charging", serde_json::json!({
+            "cmd_t": format!("{base}/cmd/ev_switch"),
+            "stat_t": format!("{base}/ev/switch_state"),
+            "payload_on": "start", "payload_off": "stop",
+            "state_on": "charging", "state_off": "idle",
+            "device_class": "outlet"}));
+        add("number", "ev_current", "EV charging current", serde_json::json!({
+            "cmd_t": format!("{base}/cmd/ev_set_current"),
+            "stat_t": format!("{base}/ev/target_current_a"),
+            "unit_of_meas": "A", "min": 6, "max": 16, "step": 1,
+            "mode": "box", "entity_category": "config"}));
+        add("select", "ev_mode", "EV mode", serde_json::json!({
+            "cmd_t": format!("{base}/cmd/ev_mode"),
+            "stat_t": format!("{base}/ev/auto_mode"),
+            "options": ["auto", "manual"],
+            "entity_category": "config"}));
+    }
     add("select", "work_mode", "Work mode", serde_json::json!({
         "cmd_t": format!("{base}/cmd/set_mode"),
         "stat_t": format!("{base}/policy/mode"),
@@ -308,6 +367,21 @@ pub fn publish_discovery(
         "stat_t": format!("{base}/battery/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
     add("sensor", "battery_temp", "Battery temperature", serde_json::json!({
         "stat_t": format!("{base}/battery/temp_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
+    add("sensor", "battery_temp_max", "Battery temperature (hottest pack)", serde_json::json!({
+        "stat_t": format!("{base}/battery/temp_max_c"), "unit_of_meas": "°C", "dev_cla": "temperature", "stat_cla": "measurement"}));
+    add("sensor", "derate_level", "Battery power limit", serde_json::json!({
+        "stat_t": format!("{base}/derate/level_percent"), "unit_of_meas": "%", "icon": "mdi:battery-alert"}));
+    add("sensor", "derate_limit", "Battery limit reason", serde_json::json!({
+        "stat_t": format!("{base}/derate/limit"), "icon": "mdi:shield-alert-outline"}));
+    add("binary_sensor", "derate_charge_blocked", "Charging blocked (protection)", serde_json::json!({
+        "stat_t": format!("{base}/derate/charge_blocked"), "payload_on": true, "payload_off": false,
+        "dev_cla": "problem"}));
+    add("binary_sensor", "derate_discharge_blocked", "Discharging blocked (protection)", serde_json::json!({
+        "stat_t": format!("{base}/derate/discharge_blocked"), "payload_on": true, "payload_off": false,
+        "dev_cla": "problem"}));
+    add("binary_sensor", "current_limiting", "Proactive current limiting", serde_json::json!({
+        "stat_t": format!("{base}/battery/current_limiting"), "payload_on": true, "payload_off": false,
+        "icon": "mdi:current-dc"}));
     add("sensor", "pv_power", "PV power", serde_json::json!({
         "stat_t": format!("{base}/pv/power_w"), "unit_of_meas": "W", "dev_cla": "power", "stat_cla": "measurement"}));
     add("sensor", "load_net_power", "Load net power", serde_json::json!({

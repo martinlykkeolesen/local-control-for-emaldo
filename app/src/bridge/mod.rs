@@ -6,9 +6,11 @@
 // the bridge learns over E2E is mapped into the shared `telemetry::State` for
 // MQTT/HA and served from the shared web document; the bridge-only modules
 // retire one by one as the driver reaches capability parity.
+pub mod actuate;
 pub mod api;
 pub mod config;
 pub mod dns;
+pub mod doh;
 pub mod e2e;
 pub mod log;
 pub mod mode;
@@ -17,7 +19,6 @@ pub mod net;
 pub mod poller;
 pub mod relay;
 pub mod run;
-pub mod actuate;
 pub mod state;
 pub mod telem;
 pub mod tls;

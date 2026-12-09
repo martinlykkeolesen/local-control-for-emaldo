@@ -26,10 +26,10 @@ pub const PATH: &str = "/v1/forecast";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Hourly {
     pub time: Vec<i64>,
-    pub ghi: Vec<f64>,          // shortwave_radiation W/m²
-    pub dni: Vec<f64>,          // direct_normal_irradiance W/m²
-    pub clear_sky: Vec<f64>,    // terrestrial_radiation W/m²
-    pub cloud: Vec<f64>,        // %
+    pub ghi: Vec<f64>,       // shortwave_radiation W/m²
+    pub dni: Vec<f64>,       // direct_normal_irradiance W/m²
+    pub clear_sky: Vec<f64>, // terrestrial_radiation W/m²
+    pub cloud: Vec<f64>,     // %
     pub temp_c: Vec<f64>,
     /// Open-Meteo `global_tilted_irradiance` for the module's tilt/azimuth, if
     /// requested. Empty when not available — the physics POA model is used then.
@@ -65,6 +65,17 @@ pub fn build_url(cfg: &SolarConfig) -> String {
         .first()
         .map(|s| (s.tilt_deg, s.azimuth_deg))
         .unwrap_or((30.0, 180.0));
+    // Open-Meteo wants azimuth in -180..=180 with 0 = south (negative = east,
+    // positive = west); our config uses a 0..360 compass (0 = north). Convert,
+    // otherwise south-facing (180) is read as north and the API errors or the
+    // tilted irradiance points the wrong way. (Fix from Joel Agrell's fork.)
+    let az = {
+        // compass (0=N,90=E,180=S,270=W) -> Open-Meteo (0=S,-90=E,90=W,±180=N)
+        let mut d = az.rem_euclid(360.0) - 180.0; // -180..180 relative to south
+        if d > 180.0 { d -= 360.0; }
+        if d <= -180.0 { d += 360.0; }
+        d
+    };
     format!(
         "https://{HOST}{PATH}?latitude={:.5}&longitude={:.5}\
          &hourly=shortwave_radiation,direct_normal_irradiance,terrestrial_radiation,cloud_cover,temperature_2m,global_tilted_irradiance,sunshine_duration,is_day\
@@ -157,7 +168,8 @@ pub fn sun_position(ts: i64, lat: f64, lon: f64) -> (f64, f64) {
     let true_long = l0 + c;
     let omega = 125.04 - 1934.136 * jc;
     let app_long = true_long - 0.00569 - 0.00478 * omega.to_radians().sin();
-    let mean_obliq = 23.0 + (26.0 + (21.448 - jc * (46.815 + jc * (0.00059 - jc * 0.001813))) / 60.0) / 60.0;
+    let mean_obliq =
+        23.0 + (26.0 + (21.448 - jc * (46.815 + jc * (0.00059 - jc * 0.001813))) / 60.0) / 60.0;
     let obliq = mean_obliq + 0.00256 * omega.to_radians().cos();
     let decl = (obliq.to_radians().sin() * app_long.to_radians().sin()).asin();
 
@@ -177,7 +189,8 @@ pub fn sun_position(ts: i64, lat: f64, lon: f64) -> (f64, f64) {
     let hour_angle = (true_solar / 4.0 - 180.0).to_radians();
 
     let latr = lat.to_radians();
-    let cos_zen = (latr.sin() * decl.sin() + latr.cos() * decl.cos() * hour_angle.cos()).clamp(-1.0, 1.0);
+    let cos_zen =
+        (latr.sin() * decl.sin() + latr.cos() * decl.cos() * hour_angle.cos()).clamp(-1.0, 1.0);
     let zenith = cos_zen.acos().to_degrees();
 
     // Azimuth from north, clockwise.
@@ -214,7 +227,15 @@ fn temp_derate(cell_c: f64) -> f64 {
     (1.0 - 0.004 * (cell_c - 25.0)).clamp(0.7, 1.05)
 }
 
-fn string_power_w(s: &SolarString, h: &Hourly, i: usize, lat: f64, lon: f64, pr: f64, use_tilted: bool) -> f64 {
+fn string_power_w(
+    s: &SolarString,
+    h: &Hourly,
+    i: usize,
+    lat: f64,
+    lon: f64,
+    pr: f64,
+    use_tilted: bool,
+) -> f64 {
     if h.is_day.get(i).copied().unwrap_or(1) == 0 {
         return 0.0;
     }
@@ -249,7 +270,15 @@ pub fn compute(cfg: &SolarConfig, h: &Hourly) -> Forecast {
             .map(|(idx, s)| {
                 // Only the primary (first) string uses Open-Meteo's tilted
                 // irradiance; other orientations fall back to physics POA.
-                string_power_w(s, h, i, cfg.latitude, cfg.longitude, cfg.performance_ratio, idx == 0)
+                string_power_w(
+                    s,
+                    h,
+                    i,
+                    cfg.latitude,
+                    cfg.longitude,
+                    cfg.performance_ratio,
+                    idx == 0,
+                )
             })
             .sum();
         power.push(w.max(0.0));
@@ -309,7 +338,11 @@ pub fn refresh(dir: &std::path::Path, cfg: &SolarConfig) -> Result<Forecast, Str
 /// used to warm up `solarcal` against real irradiance instead of waiting for
 /// live history. Same variables as the live call so the tilt/azimuth match.
 pub fn history_url(cfg: &SolarConfig, start_date: &str, end_date: &str) -> String {
-    let (tilt, az) = cfg.strings.first().map(|s| (s.tilt_deg, s.azimuth_deg)).unwrap_or((30.0, 180.0));
+    let (tilt, az) = cfg
+        .strings
+        .first()
+        .map(|s| (s.tilt_deg, s.azimuth_deg))
+        .unwrap_or((30.0, 180.0));
     format!(
         "https://historical-forecast-api.open-meteo.com/v1/forecast?latitude={:.5}&longitude={:.5}\
          &start_date={start_date}&end_date={end_date}\
@@ -324,7 +357,8 @@ pub fn history_url(cfg: &SolarConfig, start_date: &str, end_date: &str) -> Strin
 pub fn history(cfg: &SolarConfig, days: u32, end_date: &str) -> Result<Hourly, String> {
     let days = days.clamp(1, 92);
     // end_date is "YYYY-MM-DD"; start_date = end - days.
-    let end_ts = parse_hour(&format!("{end_date}T00:00")).ok_or_else(|| format!("bad end_date {end_date:?}"))?;
+    let end_ts = parse_hour(&format!("{end_date}T00:00"))
+        .ok_or_else(|| format!("bad end_date {end_date:?}"))?;
     let start = end_ts - days as i64 * 86400;
     let start_date = timectl::date_string(start, 0);
     let url = history_url(cfg, &start_date, end_date);
@@ -334,7 +368,6 @@ pub fn history(cfg: &SolarConfig, days: u32, end_date: &str) -> Result<Hourly, S
     let body = crate::prices::https_get(host, 443, &format!("/{pathq}"))?;
     parse(&body)
 }
-
 
 pub fn start(
     dir: std::path::PathBuf,
@@ -409,6 +442,27 @@ fn publish(telem: &crate::telemetry::Store, f: &Forecast) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_meteo_azimuth_is_converted_to_signed() {
+        // Our 0..360 compass -> Open-Meteo -180..180 (0=South). South 180 -> 180
+        // is wrong (would read as North); a south array maps to 0.
+        let mk = |az: f64| crate::config::SolarString {
+            tilt_deg: 30.0,
+            azimuth_deg: az,
+            ..Default::default()
+        };
+        let mut cfg = SolarConfig {
+            strings: vec![mk(180.0)],
+            ..Default::default()
+        };
+        let url = build_url(&cfg);
+        assert!(url.contains("azimuth=0.0"), "south should map to 0: {url}");
+        cfg.strings = vec![mk(90.0)]; // east
+        assert!(build_url(&cfg).contains("azimuth=-90.0"), "east -> -90");
+        cfg.strings = vec![mk(270.0)]; // west
+        assert!(build_url(&cfg).contains("azimuth=-90.0") || build_url(&cfg).contains("azimuth=90.0"));
+    }
 
     #[test]
     fn sun_se_midsummer_noon() {

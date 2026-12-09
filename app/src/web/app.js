@@ -12,6 +12,22 @@ let snap = null;
 let es = null;
 let timer = null;
 let HIST = [];
+// History chart cache for this tab: raw samples, daily roll-ups and the
+// current range/view. Reset on reload and on sign-out.
+let HIST2 = null;
+let planInited = false;
+// The mode this page last saved (Apply). Until the status confirms it, the
+// applied-mode helpers and the selector use it, so the page never flashes the
+// previous mode for a tick.
+let lastAppliedMode = null;
+let lastAppliedPlanner = null;
+// Sending-to-grid checkbox state last filled from the saved config; used to
+// stop a stale loadConfig() from undoing a click the user just made.
+let sellFromCfg = null;
+// True from Apply until the save lands: the selector keeps the user's choice
+// (declared up here so renderPolicy can read it).
+let planAppying = false;
+
 const app = {};
 let CFG = null;
 let PLANNERS = [];        // GET /api/v1/planners: id, label, declared settings
@@ -132,7 +148,7 @@ document.addEventListener("fullscreenchange", () => {
 window.addEventListener("resize", () => { renderHistory(); refreshPlanView(); });
 
 function show(which) {
-  ["setup", "login", "overview", "history", "plan", "schedule", "settings", "system", "logs"]
+  ["setup", "login", "overview", "history", "plan", "ev", "schedule", "settings", "system", "logs"]
     .forEach((id) => { const e = $(id); if (e) e.hidden = id !== which; });
   const rs = $("role-state");
   if (rs) rs.textContent = ROLE ? "running: " + ROLE + " role" : "";
@@ -147,6 +163,7 @@ function show(which) {
   // redraw when the pane is actually shown (and after the layout settles).
   if (which === "history") {
     wireHistoryChart();
+    resetHistDates();
     renderHistory();
     setTimeout(renderHistory, 60);
   }
@@ -161,8 +178,10 @@ function applyRolePanes() {
   });
   document.querySelectorAll("nav button[data-pane]").forEach((b) => {
     // Every tab exists in both roles except the raw log view, which reads
-    // the bridge's log file.
-    b.hidden = b.dataset.tab === "logs" && ROLE !== "bridge";
+    // the bridge's log file, and the EV tab, which drives the gun directly
+    // (driver role only).
+    b.hidden = (b.dataset.tab === "logs" && ROLE !== "bridge") ||
+               (b.dataset.tab === "ev" && ROLE !== "driver");
   });
 }
 
@@ -222,6 +241,10 @@ async function doLogout() {
   if (es) { es.close(); es = null; }
   clearInterval(timer);
   timer = null;
+  // Another user may log in next: drop the cached history and the range.
+  HIST2 = null;
+  HIST = [];
+  resetHistDates();
   show("login");
 }
 
@@ -231,7 +254,8 @@ async function startApp() {
   await loadStatus();
   startStream();
   wireHistoryChart();
-  loadHistory().then(defaultHistDates);
+  resetHistDates();
+  loadHistory().then(renderHistory);
   loadEvents();
 }
 
@@ -474,6 +498,7 @@ function renderDriverState(st) {
   const soc  = st.battery.soc_percent ?? 0;
 
   $("soc").textContent = soc.toFixed(1) + "%";
+  const dr = st.derate || {};
   $("soc-sub").innerHTML = kv([
     ["power", fmtkW(bat) + (bat > 50 ? " charging" : bat < -50 ? " discharging" : " idle")],
     ["sleep", st.sleep && st.sleep.sleeping ? "yes — inverters off" : undefined],
@@ -482,6 +507,11 @@ function renderDriverState(st) {
     ["temperature", (st.battery.temp_c || 0).toFixed(1) + " °C"],
     ["remaining", Math.round(st.battery.remaining_wh || 0) + " / " + Math.round(st.battery.capacity_wh || 0) + " Wh"],
     ["health / cycles", Math.round(st.battery.soh_percent || 0) + " % · " + (st.battery.cycle_count || 0)],
+    ["protection", dr.enabled === false ? "off"
+      : (dr.limit && dr.limit !== "no limit") ? dr.level + "% — " + dr.limit : "no limit"],
+    ["applied power", dr.enabled === false ? undefined
+      : fmtkW(dr.applied_w || 0) + (dr.requested_w !== undefined && dr.requested_w !== dr.applied_w
+        ? " (requested " + fmtkW(dr.requested_w) + ")" : "")],
   ]);
   $("power").innerHTML = kv([
     ["solar", fmtkW(pv)], ["grid", fmtkW(grid) + (grid > 0 ? " import" : grid < 0 ? " export" : "")],
@@ -551,6 +581,109 @@ function renderDriverState(st) {
   $("s_raw").innerHTML = keys.length ? html : "";
 
   renderPolicy({ policy: pol, actuator: st.control || {}, prices: st.prices, solar: st.solar }, null);
+  renderEv(st.ev);
+}
+
+// ---------------------------------------------------------------- EV card
+function renderEv(ev) {
+  const body = $("ev_body"), ctrl = $("ev_ctrl"), pill = $("ev_pill");
+  if (!body) return;
+  if (!ev || !ev.available) {
+    body.innerHTML = '<span class="muted">No EV charger detected. Enable it in Settings (hardware.ev_enabled), with the vendor app stopped.</span>';
+    if (ctrl) ctrl.hidden = true;
+    if ($("ev_manual")) $("ev_manual").hidden = true;
+    if (pill) { pill.textContent = "absent"; pill.className = "pill"; }
+    return;
+  }
+  if (ctrl) ctrl.hidden = false;
+  if ($("ev_manual")) $("ev_manual").hidden = false;
+  const sess = ev.session || "idle";
+  const charging = (ev.charging_w || 0) > 50;
+  if (pill) {
+    pill.textContent = ev.online ? (charging ? "charging" : sess) : "offline";
+    pill.className = "pill " + (charging ? "ok" : ev.online ? "" : "warn");
+  }
+  const stTxt = ev.online
+    ? (ev.ready ? "ready" : "idle") + " · state 0x" + (ev.state || 0).toString(16).padStart(2, "0")
+    : "offline" + (ev.last_error ? " (" + esc(ev.last_error) + ")" : "");
+  const modes = { manual: "manual", pv_excess: "PV excess", cheapest: "cheapest hours" };
+  body.innerHTML = kv([
+    ["session", "<b>" + esc(sess) + "</b>"],
+    ["status", esc(stTxt)],
+    ["charging power", charging ? fmtkW(ev.charging_w) : "—"],
+    ["current", (ev.target_current_a || 0) + " A set · " + (ev.max_current_a || 0) + " A max" +
+      (ev.desired_current_a ? " · policy wants " + ev.desired_current_a + " A" : "")],
+    ["mode", modes[ev.mode] || ev.mode || (ev.auto ? "auto" : "manual")],
+    ["fuse headroom", ev.fuse_headroom_a ? ev.fuse_headroom_a + " A allowed now" : "no fuse limit"],
+    ["charger", (ev.serial ? esc(ev.serial) : "?") + (ev.version ? " · fw " + esc(ev.version) : "")],
+    ["blocked", ev.blocked_reason ? esc(ev.blocked_reason) : undefined],
+  ]);
+  const amps = $("ev_amps");
+  if (amps && document.activeElement !== amps) {
+    amps.value = ev.target_current_a || 6;
+    const v = $("ev_amps_val"); if (v) v.textContent = amps.value;
+  }
+}
+
+async function loadEvConfig() {
+  const r = await call("/api/v1/config");
+  const j = r.j || {};
+  const hw = j.hardware || {};
+  const mode = hw.ev_charge_mode || "manual";
+  if ($("ev_mode")) $("ev_mode").value = mode;
+  if ($("ev_ready_by")) $("ev_ready_by").value = hw.ev_ready_by || "07:00";
+  if ($("ev_target_kwh")) $("ev_target_kwh").value = hw.ev_target_kwh || 0;
+  if ($("ev_max_a")) $("ev_max_a").value = hw.ev_max_current_a || 0;
+  const autoStart = hw.ev_auto_start !== false;
+  if ($("ev_autostart_on")) $("ev_autostart_on").checked = autoStart;
+  if ($("ev_autostart_off")) $("ev_autostart_off").checked = !autoStart;
+  applyEvUi(mode, autoStart);
+}
+
+function applyEvUi(mode, autoStart) {
+  if ($("ev_target_box")) $("ev_target_box").style.display = (mode === "cheapest") ? "" : "none";
+  // The Start button is only needed when the user must start it by hand.
+  const needStart = mode === "manual" || autoStart === false;
+  if ($("ev_start_box")) $("ev_start_box").hidden = !needStart;
+}
+
+async function evSaveConfig() {
+  if (!CFG || !CFG.hardware) await loadEvConfig();
+  const r0 = await call("/api/v1/config");
+  const c = (r0.j || {});
+  c.hardware = Object.assign(c.hardware || {}, {
+    ev_charge_mode: $("ev_mode").value,
+    ev_auto_start: $("ev_autostart_on").checked,
+    ev_ready_by: $("ev_ready_by").value || "",
+    ev_target_kwh: +$("ev_target_kwh").value || 0,
+    ev_max_current_a: +$("ev_max_a").value || 0,
+  });
+  const r = await call("/api/v1/config", { config: c });
+  const j = r.j || {};
+  msg("ev_settings_msg", r.ok ? "saved" : ("failed: " + (j.error || r.status)), r.ok ? "" : "warn");
+  if (r.ok) applyEvUi($("ev_mode").value, $("ev_autostart_on").checked);
+}
+
+async function evCmd(body, okText) {
+  msg("ev_msg", "…");
+  const r = await call("/api/v1/ev", body);
+  const j = r.j || {};
+  const ok = r.ok && j.ok !== false;
+  msg("ev_msg", ok ? (okText || (j.result || "ok")) : "failed: " + (j.error || r.error || ("HTTP " + r.status)), ok ? "" : "warn");
+  if (ok) loadStatus();
+}
+
+function wireEv() {
+  if ($("ev_start")) $("ev_start").addEventListener("click", () => evCmd({ cmd: "start", amps: +$("ev_amps").value || 0 }, "start requested — watch the car and status"));
+  if ($("ev_stop")) $("ev_stop").addEventListener("click", () => evCmd({ cmd: "stop" }, "stop sent"));
+  if ($("ev_amps")) {
+    $("ev_amps").addEventListener("input", () => { const v = $("ev_amps_val"); if (v) v.textContent = $("ev_amps").value; });
+    $("ev_amps").addEventListener("change", () => evCmd({ cmd: "current", amps: +$("ev_amps").value || 0 }, "current set to " + $("ev_amps").value + " A"));
+  }
+  if ($("ev_save_settings")) $("ev_save_settings").addEventListener("click", evSaveConfig);
+  if ($("ev_mode")) $("ev_mode").addEventListener("change", () => applyEvUi($("ev_mode").value, $("ev_autostart_on").checked));
+  if ($("ev_autostart_on")) $("ev_autostart_on").addEventListener("change", () => applyEvUi($("ev_mode").value, $("ev_autostart_on").checked));
+  if ($("ev_autostart_off")) $("ev_autostart_off").addEventListener("change", () => applyEvUi($("ev_mode").value, $("ev_autostart_on").checked));
 }
 
 // ---------------------------------------------------------------- plan
@@ -596,19 +729,6 @@ function renderPolicy(o, bridgeSnap) {
   const links = $("c_links");
   if (links) links.innerHTML = '<a href="#plan">Plan</a> <a href="#schedule">Schedule</a>';
 }
-let planInited = false;
-// The mode this page last saved (Apply). Until the status confirms it, the
-// applied-mode helpers and the selector use it, so the page never flashes the
-// previous mode for a tick.
-let lastAppliedMode = null;
-let lastAppliedPlanner = null;
-// Sending-to-grid checkbox state last filled from the saved config; used to
-// stop a stale loadConfig() from undoing a click the user just made.
-let sellFromCfg = null;
-// True from Apply until the save lands: the selector keeps the user's choice
-// (declared up here so renderPolicy can read it).
-let planAppying = false;
-
 // The planner the engine is running. The status carries it straight from the
 // config each policy tick, so it is authoritative even before (or without) the
 // settings document being loaded. Falls back to the config copy.
@@ -842,7 +962,6 @@ function histState() {
   }
   return HIST2;
 }
-let HIST2 = null;
 
 /// Merge samples/roll-ups into the tab cache (dedup by time).
 function histAdd(kind, arr) {
@@ -1000,8 +1119,8 @@ function renderHistory() {
     const maxTicks = Math.max(2, Math.floor(plotPx / 72));
     const fmtD = (d) => d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
     const fmtH = (d) => d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-    // Aim for a comfortable density: up to ~2/3 of the hard cap, so a 7-day
-    // range gets 7 day labels, not one every four weeks.
+    // Use the whole width: one label per ~72 px is still comfortable, and a
+    // 7-day range then gets one label per day, not one every four weeks.
     const want = Math.max(2, maxTicks);
     // stepFor works in "units" (1 = one hour / day / month); `spanU` is the
     // span measured in those units.
@@ -1011,10 +1130,10 @@ function renderHistory() {
       g += '<line x1="' + xx + '" y1="' + y0 + '" x2="' + xx + '" y2="' + y1 + '" stroke="var(--line,#333)" stroke-width="0.5" opacity=".25"/>';
       g += '<text x="' + xx + '" y="' + (H - 6) + '" fill="var(--mut,#888)" font-size="9" text-anchor="' + (anchor || "middle") + '">' + esc(label) + "</text>";
     };
-    if (spanS <= 36 * 3600) {
+    if (spanS < 2 * 86400 - 3600) {
       // Hours (with minutes only when called for), snapped to the clock.
       const hours = spanS / 3600;
-      const stH = stepFor([0.5, 1, 2, 3, 6, 12], hours) * 3600;
+      const stH = stepFor([0.5, 1, 2, 3, 6, 9, 12, 18], hours) * 3600;
       const st = Math.max(60, stH);
       const first = Math.ceil(from / st) * st;
       for (let t = first; t <= to; t += st) {
@@ -1026,7 +1145,7 @@ function renderHistory() {
       // Days, at local midnight; a leading/trailing day label is clamped so it
       // stays inside the plot.
       const dayMs = 86400000;
-      const st = stepFor([1, 2, 3, 7, 14, 28], spanS / 86400).max(1);
+      const st = Math.max(1, stepFor([1, 2, 3, 7, 14, 28], spanS / 86400));
       // First local midnight at/after `from`, then every `st` days (stepping
       // with the calendar avoids DST drift).
       let d = new Date(from * 1000);
@@ -1043,7 +1162,7 @@ function renderHistory() {
       // Months.
       let d = new Date(from * 1000);
       d = new Date(d.getFullYear(), d.getMonth() + 1, 1);
-      const st = stepFor([1, 2, 3, 6, 12], spanS / (30.4 * 86400)).max(1);
+      const st = Math.max(1, stepFor([1, 2, 3, 6, 12], spanS / (30.4 * 86400)));
       while (d.getTime() / 1000 <= to) {
         const near = x(d.getTime() / 1000) < x0 + 40 ? "start" : x(d.getTime() / 1000) > x1 - 40 ? "end" : "middle";
         put(d.getTime() / 1000, d.toLocaleDateString(undefined, { month: "short", year: "2-digit" }), near);
@@ -1099,16 +1218,35 @@ function histTimeAt(evt, svg) {
   return Math.round(from + f * (to - from));
 }
 
-/// Point the date inputs at the oldest data this tab holds, once (a default
-/// like "whole window ending yesterday" so "Show range" works with one click).
-function defaultHistDates() {
-  const h = histState();
-  const dates = [...h.raw.map((s) => s.t * 1000), ...h.rollups.map((r) => r.t * 1000)];
-  const oldest = dates.length ? Math.min(...dates) : Date.now() - 7 * 86400000;
+/// The chart is in its default view: clear From/To (and any range selection).
+/// An empty side means "the beginning" / "now", so an empty pair is not a
+/// selection — pre-filling both with today looked like a one-day range while
+/// the chart showed two.
+function clearHistRange() {
+  resetHistDates();
+}
+
+/// When the user starts typing a range, offer the other side: an empty To on
+/// a filled From means "now", which is shown explicitly; an empty From gets
+/// today as a starting point. Only ever runs on an input event.
+function hintHistRange(side) {
   const fromEl = $("hist-from"), toEl = $("hist-to");
   if (!fromEl || !toEl) return;
-  if (!fromEl.value) fromEl.value = isoDate(new Date(oldest));
-  if (!toEl.value) toEl.value = isoDate(new Date());
+  if (side === "from" && fromEl.value && !toEl.value) toEl.value = isoDate(new Date());
+  if (side === "to" && toEl.value && !fromEl.value) fromEl.value = isoDate(new Date());
+}
+
+/// Empty the date fields and the range message — the History page starts
+/// clean on every page load and after signing out.
+function resetHistDates() {
+  const h = histState();
+  h.range = "48h";
+  h.from = null;
+  h.to = null;
+  h.view = null;
+  for (const id of ["hist-from", "hist-to"]) if ($(id)) $(id).value = "";
+  if ($("hist-range-msg")) $("hist-range-msg").textContent = "";
+  if ($("hist-sel")) $("hist-sel").hidden = true;
 }
 
 function wireHistoryChart() {
@@ -1150,7 +1288,9 @@ function wireHistoryChart() {
 
   if ($("hist-48h")) $("hist-48h").addEventListener("click", backTo48h);
   if ($("hist-zoomout")) $("hist-zoomout").addEventListener("click", () => { histState().view = null; renderHistory(); });
-  defaultHistDates();
+  clearHistRange();
+  if ($("hist-from")) $("hist-from").addEventListener("change", () => hintHistRange("from"));
+  if ($("hist-to")) $("hist-to").addEventListener("change", () => hintHistRange("to"));
   if ($("hist-load")) $("hist-load").addEventListener("click", () => {
     const f = $("hist-from").value, t = $("hist-to").value;
     if (!f && !t) { msg("hist-range-msg", "pick a date", "warn"); return; }
@@ -1391,9 +1531,35 @@ function fillSettingsFields(CFG) {
   renderSolarStrings(so.strings || []);
   $("cfg_reserve").value = po.reserve_percent ?? 15;
   $("cfg_absmin").value = po.absolute_min_percent ?? 10;
+  if ($("cfg_emerg")) $("cfg_emerg").checked = !!po.emergency_charge_enabled;
+  if ($("cfg_emerg_margin")) $("cfg_emerg_margin").value = po.emergency_charge_margin_percent ?? 1;
   const op = po.optimizer || {};
   $("cfg_opt_margin").value = op.reserve_margin_percent ?? 0;
   $("cfg_sleep").checked = !(po.sleep && po.sleep.enabled === false);
+  const dr = po.derate || {};
+  if ($("cfg_derate")) $("cfg_derate").checked = dr.enabled !== false;
+  const dnum = (id, v, d) => { const e = $(id); if (e) e.value = (v === undefined || v === null) ? d : v; };
+  dnum("cfg_d_charge_min", dr.charge_temp_min_c, 0);
+  dnum("cfg_d_charge_max", dr.charge_temp_max_c, 55);
+  dnum("cfg_d_charge_lo", dr.charge_derate_temp_low_c, 5);
+  dnum("cfg_d_charge_hi", dr.charge_derate_temp_high_c, 45);
+  dnum("cfg_d_disch_min", dr.discharge_temp_min_c, -20);
+  dnum("cfg_d_disch_max", dr.discharge_temp_max_c, 60);
+  dnum("cfg_d_disch_hi", dr.discharge_derate_temp_high_c, 50);
+  dnum("cfg_d_soc_taper", dr.soc_taper_start_percent, 95);
+  dnum("cfg_d_soc_full", dr.soc_hard_stop_percent, 99.5);
+  dnum("cfg_d_soc_dlo", dr.soc_taper_discharge_start_percent, 10);
+  dnum("cfg_d_soc_empty", dr.soc_empty_percent, 3);
+  dnum("cfg_d_cell_hi", dr.cell_derate_high_mv, 3300);
+  dnum("cfg_d_cell_lo", dr.cell_empty_mv, 2900);
+  dnum("cfg_d_max_charge", dr.max_charge_w, 10800);
+  dnum("cfg_d_max_discharge", dr.max_discharge_w, 10800);
+  if ($("cfg_d_climit")) $("cfg_d_climit").checked = dr.proactive_current_limit !== false;
+  dnum("cfg_d_climit_trip", dr.current_limit_trip_a, 45);
+  dnum("cfg_d_climit_rel", dr.current_limit_release_a, 25);
+  dnum("cfg_d_climit_hold", dr.current_limit_holdoff_s, 60);
+  const ct = CFG.control || {};
+  if ($("cfg_deadman")) $("cfg_deadman").value = ct.deadman_secs ?? 120;
   $("cfg_opt_spread").value = op.min_spread_eur_kwh ?? 0.03;
   $("cfg_opt_eta").value = op.round_trip_eff ?? 0.9;
   $("cfg_opt_max").value = op.max_soc_percent ?? 100;
@@ -1421,6 +1587,9 @@ function fillSettingsFields(CFG) {
   sellFromCfg = sellSaved;
   updateDkRow();
   $("cfg_profile").value = hw.profile || "powercore2";
+  if ($("cfg_grid_fuse")) $("cfg_grid_fuse").value = hw.ev_grid_fuse_a ?? 0;
+  if ($("cfg_fuse_reserve")) $("cfg_fuse_reserve").value = hw.ev_fuse_reserve_a ?? 2;
+  if ($("cfg_ev_phases")) $("cfg_ev_phases").value = String(hw.ev_phases || 1);
   $("cfg_can").value = String(!!hw.can_listen);
   $("cfg_can_poll").value = String(!!hw.can_poll);
   $("cfg_meter").value = String(!!hw.meter_enabled);
@@ -1524,6 +1693,31 @@ async function saveSettings() {
   pol.reserve_percent = n("cfg_reserve", 15);
   pol.absolute_min_percent = n("cfg_absmin", 10);
   pol.sleep = Object.assign(pol.sleep || {}, { enabled: $("cfg_sleep").checked });
+  const der = Object.assign(pol.derate || {}, {
+    enabled: $("cfg_derate").checked,
+    charge_temp_min_c: n("cfg_d_charge_min", 0),
+    charge_temp_max_c: n("cfg_d_charge_max", 55),
+    charge_derate_temp_low_c: n("cfg_d_charge_lo", 5),
+    charge_derate_temp_high_c: n("cfg_d_charge_hi", 45),
+    discharge_temp_min_c: n("cfg_d_disch_min", -20),
+    discharge_temp_max_c: n("cfg_d_disch_max", 60),
+    discharge_derate_temp_high_c: n("cfg_d_disch_hi", 50),
+    soc_taper_start_percent: n("cfg_d_soc_taper", 95),
+    soc_full_percent: Math.max(n("cfg_d_soc_taper", 95), n("cfg_d_soc_full", 100)),
+    soc_hard_stop_percent: n("cfg_d_soc_full", 99.5),
+    soc_taper_discharge_start_percent: Math.max(n("cfg_d_soc_dlo", 10), n("cfg_d_soc_empty", 3)),
+    soc_empty_percent: n("cfg_d_soc_empty", 3),
+    cell_derate_high_mv: Math.round(n("cfg_d_cell_hi", 3300)),
+    cell_empty_mv: Math.round(n("cfg_d_cell_lo", 2900)),
+    max_charge_w: Math.max(0, Math.round(n("cfg_d_max_charge", 0))),
+    max_discharge_w: Math.max(0, Math.round(n("cfg_d_max_discharge", 0))),
+    proactive_current_limit: $("cfg_d_climit").checked,
+    current_limit_trip_a: n("cfg_d_climit_trip", 45),
+    current_limit_release_a: n("cfg_d_climit_rel", 25),
+    current_limit_holdoff_s: Math.max(0, Math.round(n("cfg_d_climit_hold", 60))),
+  });
+  pol.derate = der;
+  if ($("cfg_deadman")) c.control = Object.assign(c.control || {}, { deadman_secs: Math.max(0, Math.round(n("cfg_deadman", 120))) });
   pol.optimizer = Object.assign(pol.optimizer || {}, {
     min_spread_eur_kwh: n("cfg_opt_spread", 0.03),
     round_trip_eff: n("cfg_opt_eta", 0.9), max_soc_percent: n("cfg_opt_max", 100),
@@ -1554,7 +1748,14 @@ async function saveSettings() {
     display_brightness: Math.max(0, Math.min(100, n("cfg_brightness", 50))),
     display_backlight_timeout_secs: Math.max(0, n("cfg_bl_timeout", 60)),
   });
+  if ($("cfg_grid_fuse")) c.hardware.ev_grid_fuse_a = Math.max(0, n("cfg_grid_fuse", 0));
+  if ($("cfg_fuse_reserve")) c.hardware.ev_fuse_reserve_a = Math.max(0, n("cfg_fuse_reserve", 2));
+  if ($("cfg_ev_phases")) c.hardware.ev_phases = Math.max(1, n("cfg_ev_phases", 1));
   c.device = Object.assign(c.device || {}, { name: $("cfg_device_name").value });
+  if ($("cfg_emerg")) {
+    c.policy.emergency_charge_enabled = $("cfg_emerg").checked;
+    c.policy.emergency_charge_margin_percent = Math.max(0, n("cfg_emerg_margin", 1));
+  }
   if ($("cfg_hist_raw")) {
     c.history = { raw_days: Math.max(1, n("cfg_hist_raw", 30)), rollup_days: Math.max(0, n("cfg_hist_rollup", 0)) };
   }
@@ -1882,6 +2083,7 @@ document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click
   if (b.dataset.tab === "system") { if (ROLE === "bridge") loadSystem(); }
   if (b.dataset.tab === "logs") loadLogs();
   if (b.dataset.tab === "plan") loadStatus();
+  if (b.dataset.tab === "ev") { loadStatus(); loadEvConfig(); }
 }));
 
 $("do-setup").addEventListener("click", doSetup);
@@ -1939,5 +2141,6 @@ $("logq").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs()
 
 wireBridgeSettings();
 wireDriverSettings();
+wireEv();
 try { setAdv(localStorage.getItem("emaldo_adv") === "1"); } catch (e) {}
 boot();
